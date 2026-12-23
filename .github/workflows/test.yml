@@ -222,3 +222,51 @@ jobs:
           # mutate the env at the test level.
           SENTRY_PUBSUB_HMAC_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
         run: cd api && python -m pytest tests/ -v
+
+  schema-upgrade:
+    # #217: the job above only covers a fresh install. This one upgrades the
+    # v1.5.1 schema through migrations 029+ and fails if the result differs
+    # from db/schema.sql.
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sentry
+          POSTGRES_PASSWORD: sentry
+          POSTGRES_DB: sentry
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: sentry
+      PGPASSWORD: sentry
+      PGDATABASE: sentry
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch the v1.5.1 baseline
+        # The commit tag v1.5.1 points at. Keep in step with
+        # BASELINE_COMMIT in schema_upgrade_check.py.
+        run: >-
+          git fetch --no-tags --depth=1
+          https://github.com/hightower-systems/sentry-wms.git
+          f01f6e4c2736d3a1224e379272036ca910fee0b4
+
+      - name: Test the schema comparison
+        run: python -m unittest discover -s .github/scripts -v
+
+      - name: Compare upgraded and fresh schemas
+        run: python .github/scripts/schema_upgrade_check.py
