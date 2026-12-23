@@ -4,6 +4,21 @@ All notable changes to Sentry WMS will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.38.0] - 2026-12-23
+
+Pickers can no longer confirm more units than a bin holds. Handheld users can update the preferred bin after an item transfer, and POS clients can check up to 32 SKUs in one request.
+
+### Added
+
+- After an item transfer, the handheld offers to set or change the preferred bin when the destination differs. If the lookup fails, the existing preference stays untouched.
+- POS clients can call `POST /api/v1/pos/availability-batch` with 1 to 32 SKUs using the existing `pos.dispatch` scope.
+
+### Maintenance
+
+- Isolated PostgreSQL migration tests and removed network dependencies from offline test runs.
+- Updated PyJWT and JavaScript dependencies. Use Node.js 22 or newer for mobile tooling.
+- Aligned API, admin and handheld version displays with this release. Rebuild the handheld from source (Android versionCode 14).
+
 ### Fixed
 
 - Admin release, handheld cancellation and automatic batch replacement now
