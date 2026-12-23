@@ -333,13 +333,14 @@ class TestPickTasksXor:
         finally:
             conn.close()
 
+    # These inserts check immediate constraints. Roll back the whole fixture
+    # so an open batch cannot claim inventory in later transfer tests.
     def test_accepts_to_only(self):
         conn = _make_conn()
         try:
             batch_id = _make_pick_batch(conn, warehouse_id=1)
             to_id = _make_to(conn)
             line_id = _make_to_line(conn, to_id)
-            conn.commit()
             cur = conn.cursor()
             cur.execute(
                 "INSERT INTO pick_tasks "
@@ -349,9 +350,9 @@ class TestPickTasksXor:
                 (batch_id, to_id, line_id),
             )
             pid = cur.fetchone()[0]
-            conn.commit()
             assert pid is not None
         finally:
+            conn.rollback()
             conn.close()
 
     def test_accepts_so_only(self):
@@ -375,7 +376,6 @@ class TestPickTasksXor:
                 (so_id,),
             )
             so_line_id = cur.fetchone()[0]
-            conn.commit()
             cur.execute(
                 "INSERT INTO pick_tasks "
                 "(batch_id, so_id, so_line_id, item_id, bin_id, "
@@ -384,8 +384,8 @@ class TestPickTasksXor:
                 (batch_id, so_id, so_line_id),
             )
             assert cur.fetchone()[0] is not None
-            conn.commit()
         finally:
+            conn.rollback()
             conn.close()
 
 
