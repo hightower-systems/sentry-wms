@@ -4,6 +4,18 @@ All notable changes to Sentry WMS will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Databases created from `db/schema.sql` now match databases upgraded through
+  the migrations. Migration 082 makes `audit_log` own its `log_id` sequence and
+  gives the unique constraint on `sales_orders.idempotency_key` one name. Run it
+  on every existing database; it changes nothing where the schema already matches.
+
+### Maintenance
+
+- CI upgrades the v1.5.1 schema through every later migration and fails if the
+  result differs from `db/schema.sql` (#217).
+
 ## [v1.38.0] - 2026-12-23
 
 Pickers can no longer confirm more units than a bin holds. Handheld users can update the preferred bin after an item transfer, and POS clients can check up to 32 SKUs in one request.
