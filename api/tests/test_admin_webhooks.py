@@ -925,17 +925,26 @@ class TestPatchUpdate:
     def test_private_url_rejected_on_url_change(
         self, client, auth_headers, monkeypatch
     ):
-        self._publishes(monkeypatch)
-        monkeypatch.delenv("SENTRY_ALLOW_INTERNAL_WEBHOOKS", raising=False)
+        captured = self._publishes(monkeypatch)
+        # Create under the opt-out so the valid starting URL needs no
+        # public DNS. The guard is live for the PATCH under test, whose
+        # IP literal resolves without a lookup.
         created = _create_one(client, auth_headers)
+        monkeypatch.delenv("SENTRY_ALLOW_INTERNAL_WEBHOOKS", raising=False)
         sub_id = created["subscription_id"]
+        url_before = _row_by_id(sub_id)[3]
         resp = client.patch(
             f"/api/admin/webhooks/{sub_id}",
             json={"delivery_url": "https://127.0.0.1/x"},
             headers=auth_headers,
         )
         assert resp.status_code == 400
-        assert resp.get_json()["error"] == "private_destination"
+        body = resp.get_json()
+        assert body["error"] == "private_destination"
+        # The address check refused it, not a DNS failure.
+        assert "['127.0.0.1'] are in a private" in body["detail"]
+        assert _row_by_id(sub_id)[3] == url_before
+        assert captured == []
 
     def test_unknown_event_types_rejected(
         self, client, auth_headers, monkeypatch

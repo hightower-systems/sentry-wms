@@ -26,6 +26,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import psycopg2
 import pytest
 
+from _fk_restrict_helpers import assert_delete_restricted
+
 
 def _make_conn():
     return psycopg2.connect(os.environ["DATABASE_URL"])
@@ -40,14 +42,7 @@ def _ensure_connector(cur, connector_id="test-conn-030"):
     return connector_id
 
 
-def _make_subscription():
-    """Return (subscription_id, cleanup_fn). The cleanup deletes
-    the subscription, which RESTRICT-FKs against any remaining
-    delivery rows; tests that insert deliveries are responsible
-    for clearing them before calling cleanup."""
-    conn = _make_conn()
-    conn.autocommit = True
-    cur = conn.cursor()
+def _insert_subscription(cur):
     connector_id = _ensure_connector(cur)
     cur.execute(
         """
@@ -57,7 +52,18 @@ def _make_subscription():
         """,
         (connector_id, "deliveries test", "https://example.invalid/hook"),
     )
-    sub_id = cur.fetchone()[0]
+    return cur.fetchone()[0]
+
+
+def _make_subscription():
+    """Return (subscription_id, cleanup_fn). The cleanup deletes
+    the subscription, which RESTRICT-FKs against any remaining
+    delivery rows; tests that insert deliveries are responsible
+    for clearing them before calling cleanup."""
+    conn = _make_conn()
+    conn.autocommit = True
+    cur = conn.cursor()
+    sub_id = _insert_subscription(cur)
     conn.close()
 
     def cleanup():
@@ -322,32 +328,30 @@ class TestWebhookDeliveriesRestrictForeignKey:
     the supported path."""
 
     def test_subscription_delete_blocked_by_delivery_row(self):
-        sub_id, cleanup = _make_subscription()
+        # Never committed: closing the connection discards the rows.
+        conn = _make_conn()
         try:
-            conn = _make_conn()
-            try:
-                cur = conn.cursor()
-                cur.execute(
-                    """
-                    INSERT INTO webhook_deliveries
-                        (subscription_id, event_id, attempt_number, status,
-                         scheduled_at, secret_generation)
-                    VALUES (%s, 1, 1, 'pending', NOW(), 1)
-                    """,
-                    (str(sub_id),),
-                )
-                conn.commit()
-
-                with pytest.raises(psycopg2.errors.ForeignKeyViolation):
-                    cur.execute(
-                        "DELETE FROM webhook_subscriptions WHERE subscription_id = %s",
-                        (str(sub_id),),
-                    )
-                conn.rollback()
-            finally:
-                conn.close()
+            cur = conn.cursor()
+            sub_id = _insert_subscription(cur)
+            cur.execute(
+                """
+                INSERT INTO webhook_deliveries
+                    (subscription_id, event_id, attempt_number, status,
+                     scheduled_at, secret_generation)
+                VALUES (%s, 1, 1, 'pending', NOW(), 1)
+                RETURNING delivery_id
+                """,
+                (str(sub_id),),
+            )
+            delivery_id = cur.fetchone()[0]
+            assert_delete_restricted(
+                conn,
+                parent=("webhook_subscriptions", "subscription_id", str(sub_id)),
+                child=("webhook_deliveries", "delivery_id", delivery_id),
+                constraint="webhook_deliveries_subscription_id_fkey",
+            )
         finally:
-            cleanup()
+            conn.close()
 
 
 class TestWebhookDeliveriesBigSerial:

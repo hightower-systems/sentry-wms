@@ -31,7 +31,7 @@ import shutil
 import subprocess
 import sys
 import uuid
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlsplit
 
 os.environ.setdefault("DATABASE_URL", "postgresql://sentry:sentry@localhost:5432/sentry")
 os.environ.setdefault("JWT_SECRET", "NEVER_USE_THIS_IN_PRODUCTION_32!")
@@ -122,8 +122,14 @@ def _admin_url():
 
 
 def _scratch_url(db_name):
-    parsed = urlparse(_admin_url())
-    return urlunparse(parsed._replace(path=f"/{db_name}"))
+    """Swap the database name in the admin URL, keeping the rest.
+
+    Built by hand because urlunparse drops the empty authority of a
+    socket URL: postgresql:///db becomes postgresql:/db, which psql
+    takes for a literal database name."""
+    parsed = urlsplit(_admin_url())
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme}://{parsed.netloc}/{db_name}{query}"
 
 
 def _make_scratch_db():
@@ -249,6 +255,30 @@ def _run_role_script(script_filename, scratch_db, var_value=None):
             var_name = "sentry_dispatcher_password"
         cmd.extend(["-v", f"{var_name}={var_value}"])
     return subprocess.run(cmd, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(
+    "admin_url,expected",
+    [
+        ("postgresql:///app", "postgresql:///scratch"),
+        (
+            "postgresql:///app?host=/run/pg&port=5433",
+            "postgresql:///scratch?host=/run/pg&port=5433",
+        ),
+        (
+            "postgresql://u:p%40ss@localhost:5432/app",
+            "postgresql://u:p%40ss@localhost:5432/scratch",
+        ),
+        (
+            "postgresql://u:pw@db.example/app?sslmode=require",
+            "postgresql://u:pw@db.example/scratch?sslmode=require",
+        ),
+    ],
+    ids=["socket", "socket-query", "hosted", "hosted-query"],
+)
+def test_scratch_url_only_replaces_database(monkeypatch, admin_url, expected):
+    monkeypatch.setenv("DATABASE_URL", admin_url)
+    assert _scratch_url("scratch") == expected
 
 
 @pytest.mark.parametrize(

@@ -21,10 +21,16 @@ os.environ.setdefault("SENTRY_ENCRYPTION_KEY", "t5hPIEVn_O41qfiMqAiPEnwzQh68o3Es
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import psycopg2
+import pytest
 from psycopg2.extras import Json
+
+from _fk_restrict_helpers import assert_delete_restricted
 
 
 def _make_conn():
+    """Tests here never commit. Closing the connection rolls back every
+    staged row, so a failure at any point cannot leak an allowlist row
+    into the boot-time mapping cross-check of later test modules."""
     return psycopg2.connect(os.environ["DATABASE_URL"])
 
 
@@ -33,15 +39,6 @@ def _ensure_allowlist(conn, source_system):
     cur.execute(
         "INSERT INTO inbound_source_systems_allowlist (source_system, kind) "
         "VALUES (%s, 'internal_tool') ON CONFLICT DO NOTHING",
-        (source_system,),
-    )
-    cur.close()
-
-
-def _drop_allowlist(conn, source_system):
-    cur = conn.cursor()
-    cur.execute(
-        "DELETE FROM inbound_source_systems_allowlist WHERE source_system = %s",
         (source_system,),
     )
     cur.close()
@@ -60,12 +57,6 @@ def _make_token(conn):
     token_id = cur.fetchone()[0]
     cur.close()
     return token_id
-
-
-def _drop_token(conn, token_id):
-    cur = conn.cursor()
-    cur.execute("DELETE FROM wms_tokens WHERE token_id = %s", (token_id,))
-    cur.close()
 
 
 class TestInboundItemsShape:
@@ -168,33 +159,23 @@ class TestInboundItemsBehavior:
     def test_idempotency_unique_rejects_duplicate(self):
         ss = f"items-uniq-{uuid.uuid4().hex[:8]}"
         conn = _make_conn()
-        conn.autocommit = True
         try:
             _ensure_allowlist(conn, ss)
             token_id = _make_token(conn)
             self._insert_row(conn, ss, token_id, "SKU-1", "v1")
-            try:
+            with pytest.raises(psycopg2.errors.UniqueViolation):
                 self._insert_row(conn, ss, token_id, "SKU-1", "v1")
-            except psycopg2.errors.UniqueViolation:
-                cur = conn.cursor()
-                cur.execute("DELETE FROM inbound_items WHERE source_system = %s", (ss,))
-                cur.close()
-                _drop_token(conn, token_id)
-                _drop_allowlist(conn, ss)
-                return
-            raise AssertionError("duplicate idempotency triple should have raised")
         finally:
             conn.close()
 
     def test_status_check_rejects_bogus(self):
         ss = f"items-status-{uuid.uuid4().hex[:8]}"
         conn = _make_conn()
-        conn.autocommit = True
         try:
             _ensure_allowlist(conn, ss)
             token_id = _make_token(conn)
             cur = conn.cursor()
-            try:
+            with pytest.raises(psycopg2.errors.CheckViolation):
                 cur.execute(
                     "INSERT INTO inbound_items "
                     "(source_system, external_id, external_version, canonical_id, "
@@ -202,31 +183,22 @@ class TestInboundItemsBehavior:
                     "VALUES (%s, 'SKU-x', 'v1', %s, '{}'::jsonb, '{}'::jsonb, %s, 'pending')",
                     (ss, str(uuid.uuid4()), token_id),
                 )
-            except psycopg2.errors.CheckViolation:
-                _drop_token(conn, token_id)
-                _drop_allowlist(conn, ss)
-                return
-            raise AssertionError("status='pending' should have raised CheckViolation")
         finally:
             conn.close()
 
     def test_token_delete_with_inbound_row_raises_restrict(self):
         ss = f"items-tokfk-{uuid.uuid4().hex[:8]}"
         conn = _make_conn()
-        conn.autocommit = True
         try:
             _ensure_allowlist(conn, ss)
             token_id = _make_token(conn)
             inbound_id = self._insert_row(conn, ss, token_id, "SKU-tokfk", "v1")
-            cur = conn.cursor()
-            try:
-                cur.execute("DELETE FROM wms_tokens WHERE token_id = %s", (token_id,))
-            except psycopg2.errors.ForeignKeyViolation:
-                cur.execute("DELETE FROM inbound_items WHERE inbound_id = %s", (inbound_id,))
-                _drop_token(conn, token_id)
-                _drop_allowlist(conn, ss)
-                return
-            raise AssertionError("DELETE on referenced wms_tokens row should have raised FK violation")
+            assert_delete_restricted(
+                conn,
+                parent=("wms_tokens", "token_id", token_id),
+                child=("inbound_items", "inbound_id", inbound_id),
+                constraint="inbound_items_ingested_via_token_id_fkey",
+            )
         finally:
             conn.close()
 
