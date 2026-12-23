@@ -24,11 +24,13 @@ from schemas.pick_walks import (
 from services.picking_service import (
     AlreadyInBatchError,
     BarcodeError,
+    InsufficientBinStockError,
     InsufficientCoverageError,
     cancel_stale_self_batch,
     complete_batch,
     confirm_pick,
     create_pick_batch,
+    BatchHasShippedOrder,
     full_revert_batch,
     get_batch_tasks,
     get_next_task,
@@ -39,6 +41,19 @@ from services.picking_service import (
 from utils.validation import validate_body
 
 picking_bp = Blueprint("picking", __name__)
+
+
+def _refuse_for_bin_stock(e):
+    """Undo everything the pick wrote and tell the picker what the bin holds."""
+    g.db.rollback()
+    return jsonify({
+        "error_type": "insufficient_bin_stock",
+        "error": str(e),
+        "sku": e.sku,
+        "bin_code": e.bin_code,
+        "quantity_on_hand": e.quantity_on_hand,
+        "quantity_requested": e.quantity_requested,
+    }), 409
 
 
 @picking_bp.route("/active-batch")
@@ -100,6 +115,15 @@ def active_batch():
     })
 
 
+def _shipped_batch_conflict(exc):
+    g.db.rollback()
+    return jsonify({
+        "error_type": "batch_has_shipped_orders",
+        "error": "This batch includes shipped picks. Ask a lead to review the shipment before releasing it.",
+        "shipped_orders": exc.so_numbers,
+    }), 409
+
+
 @picking_bp.route("/create-batch", methods=["POST"])
 @require_auth
 @validate_body(CreateBatchRequest)
@@ -114,6 +138,8 @@ def create_batch(validated):
             exclude_so_ids=validated.exclude_so_ids,
         )
         return jsonify(result)
+    except BatchHasShippedOrder as exc:
+        return _shipped_batch_conflict(exc)
     except InsufficientCoverageError as e:
         return jsonify({
             "error_type": "insufficient_coverage",
@@ -175,6 +201,8 @@ def create_wave(validated):
                 exclude_so_ids=validated.exclude_so_ids,
             )
             return jsonify(result)
+        except BatchHasShippedOrder as exc:
+            return _shipped_batch_conflict(exc)
         except InsufficientCoverageError as e:
             # error_type distinguishes this 409 from already_in_batch so the
             # mobile client knows to render the per-SKU shortfall modal rather
@@ -265,6 +293,8 @@ def confirm(validated):
             username=g.current_user["username"],
         )
         return jsonify({"message": "Pick confirmed", **result})
+    except InsufficientBinStockError as e:
+        return _refuse_for_bin_stock(e)
     except BarcodeError as e:
         g.db.rollback()
         return jsonify({"error": str(e)}), 400
@@ -295,6 +325,8 @@ def short(validated):
             username=g.current_user["username"],
         )
         return jsonify({"message": "Short pick recorded", **result})
+    except InsufficientBinStockError as e:
+        return _refuse_for_bin_stock(e)
     except ValueError as e:
         g.db.rollback()
         return jsonify({"error": str(e)}), 400
@@ -351,10 +383,13 @@ def cancel_batch(validated):
     if not ok:
         return denied
 
-    result = full_revert_batch(
-        g.db, batch_id=batch_id,
-        username=g.current_user["username"],
-    )
+    try:
+        result = full_revert_batch(
+            g.db, batch_id=batch_id,
+            username=g.current_user["username"],
+        )
+    except BatchHasShippedOrder as exc:
+        return _shipped_batch_conflict(exc)
     g.db.commit()
     return jsonify({
         "message": "Batch cancelled",

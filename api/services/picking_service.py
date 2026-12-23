@@ -15,12 +15,27 @@ from services.inventory_service import add_inventory
 
 from constants import (
     BATCH_OPEN, BATCH_IN_PROGRESS, BATCH_COMPLETED, BATCH_CANCELLED,
-    SO_OPEN, SO_PICKED,
+    SO_OPEN, SO_PICKED, SO_SHIPPED, SO_CANCELLED, SO_REFUNDED,
     TASK_PENDING, TASK_PICKED, TASK_SHORT, TASK_SKIPPED, TASK_RELEASED,
     ACTION_PICK, ACTION_SO_PICK_RELEASED, ACTION_SO_ALLOCATION_RELEASED,
     BIN_PICKABLE, BIN_PICKABLE_STAGING,
     order_type_allows_fulfillment_ops,
 )
+
+
+class InsufficientBinStockError(ValueError):
+    """Raised when a pick or short pick takes more units than its bin holds.
+    The caller rolls back, so the task stays PENDING."""
+    def __init__(self, sku, bin_code, quantity_on_hand, quantity_requested):
+        self.sku = sku
+        self.bin_code = bin_code
+        self.quantity_on_hand = quantity_on_hand
+        self.quantity_requested = quantity_requested
+        super().__init__(
+            f"Pick not recorded. Bin {bin_code} shows {quantity_on_hand} of {sku}, "
+            f"but this pick takes {quantity_requested}. Have the bin counted, "
+            f"or short the pick to {quantity_on_hand}."
+        )
 
 
 class InsufficientCoverageError(Exception):
@@ -719,6 +734,60 @@ def get_next_task(db, batch_id):
     return result
 
 
+def _take_picked_stock(db, task, quantity):
+    """Take ``quantity`` picked units out of the task's bin and release the
+    task's reservation. Raises InsufficientBinStockError when the bin holds
+    fewer units.
+
+    A bin has one inventory row per lot, and the task does not record which
+    one it reserved. Reserved rows go first, and each unit comes off one row.
+    """
+    rows = db.execute(
+        text(
+            """
+            SELECT inventory_id, quantity_on_hand, quantity_allocated
+              FROM inventory
+             WHERE item_id = :iid AND bin_id = :bid
+             ORDER BY inventory_id
+             FOR UPDATE
+            """
+        ),
+        {"iid": task.item_id, "bid": task.bin_id},
+    ).fetchall()
+
+    on_hand = sum(max(0, r.quantity_on_hand) for r in rows)
+    if quantity > on_hand:
+        names = db.execute(
+            text(
+                "SELECT i.sku, b.bin_code FROM items i, bins b "
+                " WHERE i.item_id = :iid AND b.bin_id = :bid"
+            ),
+            {"iid": task.item_id, "bid": task.bin_id},
+        ).fetchone()
+        raise InsufficientBinStockError(names.sku, names.bin_code, on_hand, quantity)
+
+    to_take, to_release = quantity, task.quantity_to_pick
+    for r in sorted(rows, key=lambda r: r.quantity_allocated <= 0):
+        take = min(to_take, max(0, r.quantity_on_hand))
+        release = min(to_release, max(0, r.quantity_allocated))
+        if take == 0 and release == 0:
+            continue
+        db.execute(
+            text(
+                """
+                UPDATE inventory
+                   SET quantity_on_hand = quantity_on_hand - :take,
+                       quantity_allocated = quantity_allocated - :release,
+                       updated_at = NOW()
+                 WHERE inventory_id = :inv_id
+                """
+            ),
+            {"take": take, "release": release, "inv_id": r.inventory_id},
+        )
+        to_take -= take
+        to_release -= release
+
+
 def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
     # 1. Load pick task
     task = db.execute(
@@ -730,6 +799,7 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
                    pt.tote_number
             FROM pick_tasks pt
             WHERE pt.pick_task_id = :tid
+            FOR UPDATE OF pt
             """
         ),
         {"tid": pick_task_id},
@@ -794,6 +864,14 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
         ).fetchall()
 
         if breakdown:
+            # The loop below credits every order its full share, so a
+            # partial confirm would credit units that never left the bin
+            #. A short pick splits the units between the orders.
+            if quantity_picked < task.quantity_to_pick:
+                raise ValueError(
+                    f"This wave pick needs all {task.quantity_to_pick} units. "
+                    f"Short the pick to record {quantity_picked}."
+                )
             # Wave pick - update each contributing SO line
             for bd in breakdown:
                 db.execute(
@@ -817,7 +895,7 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
                 {"qty": quantity_picked, "sol_id": task.so_line_id},
             )
 
-    # 5. Update inventory (floor at zero for safety).
+    # 5. Update inventory.
     #
     # SO picks decrement source on_hand + allocated immediately: the
     # picked stock is committed to the SO and not returnable through
@@ -830,18 +908,7 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
     # rejection therefore leaves source stock intact for re-pick;
     # short-close on the line is the operator-side closeout.
     if task.to_id is None:
-        db.execute(
-            text(
-                """
-                UPDATE inventory
-                SET quantity_on_hand = GREATEST(0, quantity_on_hand - :picked),
-                    quantity_allocated = GREATEST(0, quantity_allocated - :allocated),
-                    updated_at = NOW()
-                WHERE item_id = :iid AND bin_id = :bid
-                """
-            ),
-            {"picked": quantity_picked, "allocated": task.quantity_to_pick, "iid": task.item_id, "bid": task.bin_id},
-        )
+        _take_picked_stock(db, task, quantity_picked)
 
     # 6. Get remaining count
     remaining = db.execute(
@@ -927,6 +994,7 @@ def short_pick(db, pick_task_id, quantity_available, username):
                    pt.bin_id, pt.quantity_to_pick, pt.status, pt.tote_number
             FROM pick_tasks pt
             WHERE pt.pick_task_id = :tid
+            FOR UPDATE OF pt
             """
         ),
         {"tid": pick_task_id},
@@ -958,19 +1026,8 @@ def short_pick(db, pick_task_id, quantity_available, username):
         {"qty": quantity_available, "user": username, "tid": pick_task_id, "task_status": TASK_SHORT},
     )
 
-    # 3. Update inventory (floor at zero for safety)
-    db.execute(
-        text(
-            """
-            UPDATE inventory
-            SET quantity_on_hand = GREATEST(0, quantity_on_hand - :picked),
-                quantity_allocated = GREATEST(0, quantity_allocated - :allocated),
-                updated_at = NOW()
-            WHERE item_id = :iid AND bin_id = :bid
-            """
-        ),
-        {"picked": quantity_available, "allocated": task.quantity_to_pick, "iid": task.item_id, "bid": task.bin_id},
-    )
+    # 3. Update inventory
+    _take_picked_stock(db, task, quantity_available)
 
     # 4. Update sales_order_lines.quantity_picked (wave or standard)
     breakdown = db.execute(
@@ -1855,6 +1912,48 @@ def _get_contributing_orders(db, pick_task_id):
     return [{"so_number": r.so_number, "quantity": r.quantity} for r in rows]
 
 
+class BatchHasShippedOrder(Exception):
+    """Raised by full_revert_batch when the batch holds
+    picked units of an order that has shipped."""
+
+    def __init__(self, so_numbers):
+        self.so_numbers = so_numbers
+        super().__init__(f"Batch holds picked units of shipped orders: {so_numbers}")
+
+
+def _shipped_orders_on_batch(db, batch_id):
+    """Orders with units picked on this batch that have shipped, so releasing
+    the batch would credit the bin for units that left the building. Pooled
+    picks count per wave_pick_breakdown share. quantity_shipped catches a
+    header demoted without voiding the shipment. Cancelled / refunded orders
+    are excluded: full_revert_batch already leaves their picks alone."""
+    return list(db.execute(
+        text(
+            """
+            SELECT DISTINCT so.so_number
+              FROM pick_tasks pt
+              LEFT JOIN wave_pick_breakdown wb ON wb.pick_task_id = pt.pick_task_id
+              JOIN sales_orders so ON so.so_id = COALESCE(wb.so_id, pt.so_id)
+              LEFT JOIN sales_order_lines sol
+                ON sol.so_line_id = CASE WHEN wb.id IS NULL
+                                         THEN pt.so_line_id ELSE wb.so_line_id END
+             WHERE pt.batch_id = :bid
+               AND pt.status IN (:picked, :short)
+               AND CASE WHEN wb.id IS NULL
+                        THEN pt.quantity_picked ELSE wb.quantity_picked END > 0
+               AND so.status NOT IN (:cancelled, :refunded)
+               AND (so.status = :shipped OR sol.quantity_shipped > 0)
+             ORDER BY so.so_number
+            """
+        ),
+        {
+            "bid": batch_id, "picked": TASK_PICKED, "short": TASK_SHORT,
+            "cancelled": SO_CANCELLED, "refunded": SO_REFUNDED,
+            "shipped": SO_SHIPPED,
+        },
+    ).scalars())
+
+
 def full_revert_batch(db, batch_id, username):
     """Cancel a batch and unwind every effect so the SOs in it are
     indistinguishable from "never started picking."
@@ -1888,16 +1987,23 @@ def full_revert_batch(db, batch_id, username):
       SKIPPED / RELEASED -> already terminal, no-op (idempotent
         re-entry).
 
-    Writes one SO_PICK_RELEASED audit row per task whose
-    quantity_picked > 0 (the physical inventory event), plus one
-    SO_ALLOCATION_RELEASED row per task whose allocation was undone
-    (the line-state event). TO-batch lanes are out of scope: this
-    helper only revert SO picks; TO unwind goes through the existing
-    transfer_order_service helpers."""
+    A pooled wave task is unwound per wave_pick_breakdown share, against
+    each order's own line, rather than wholly against pick_tasks.so_id.
+    A share already released from its order is left alone.
+
+    Writes one SO_PICK_RELEASED audit row per task (per share, on a
+    pooled task) whose quantity_picked > 0 (the physical inventory
+    event), plus one SO_ALLOCATION_RELEASED row per task (per share)
+    whose allocation was undone (the line-state event). TO-batch lanes
+    are out of scope: this helper only revert SO picks; TO unwind goes
+    through the existing transfer_order_service helpers.
+
+    Every release path raises BatchHasShippedOrder
+    before any write when the batch holds picked units of a shipped order."""
     batch = db.execute(
         text(
             "SELECT batch_id, status, warehouse_id "
-            "  FROM pick_batches WHERE batch_id = :bid"
+            "  FROM pick_batches WHERE batch_id = :bid FOR UPDATE"
         ),
         {"bid": batch_id},
     ).fetchone()
@@ -1920,6 +2026,30 @@ def full_revert_batch(db, batch_id, username):
         {"bid": batch_id},
     ).fetchall()
 
+    # Lock every order on the batch (pooled shares included), in
+    # so_id order, before reading whether it is cancelled. A cancel holds
+    # its order row while it settles, so it either finishes first (and its
+    # share is skipped below) or waits until this release has run.
+    settled = {
+        r.so_id for r in db.execute(
+            text(
+                "SELECT so_id, status FROM sales_orders WHERE so_id IN ("
+                "   SELECT so_id FROM pick_tasks WHERE batch_id = :bid"
+                "   UNION SELECT wb.so_id FROM wave_pick_breakdown wb"
+                "     JOIN pick_tasks pt ON pt.pick_task_id = wb.pick_task_id"
+                "    WHERE pt.batch_id = :bid) "
+                " ORDER BY so_id FOR UPDATE"
+            ),
+            {"bid": batch_id},
+        ).fetchall()
+        if r.status in (SO_CANCELLED, SO_REFUNDED)
+    }
+
+    # Read under the order locks above, so a ship that got there first
+    # is seen and one that arrives later waits.
+    shipped = _shipped_orders_on_batch(db, batch_id)
+    if shipped:
+        raise BatchHasShippedOrder(shipped)
     released_count = 0
     for t in tasks:
         # Skip TO lanes (so_id is NULL on TO tasks): the SO-side unwind
@@ -1929,7 +2059,42 @@ def full_revert_batch(db, batch_id, username):
         if t.so_id is None:
             continue
         qty_to_pick = int(t.quantity_to_pick or 0)
-        qty_picked = int(t.quantity_picked or 0)
+
+        if t.status not in (TASK_PENDING, TASK_PICKED, TASK_SHORT):
+            # SKIPPED / RELEASED already terminal; allocation either
+            # never booked or already undone via revert flow.
+            continue
+
+        # One part per order line the task served: (so_id, so_line_id,
+        # picked, allocated, breakdown id). A pooled wave task serves
+        # every order in its wave_pick_breakdown, each for its own share;
+        # unwinding the whole task against pick_tasks.so_id left the
+        # other orders holding their picks and allocation. A share already
+        # released from its order (quantity_picked 0 on a PICKED task)
+        # settled its line and bin then, so it is skipped here.
+        shares = db.execute(
+            text(
+                "SELECT id, so_id, so_line_id, quantity, quantity_picked "
+                "  FROM wave_pick_breakdown "
+                " WHERE pick_task_id = :tid "
+                " ORDER BY id "
+                " FOR UPDATE"
+            ),
+            {"tid": t.pick_task_id},
+        ).fetchall()
+        if shares:
+            parts = [
+                (sh.so_id, sh.so_line_id, int(sh.quantity_picked or 0),
+                 int(sh.quantity or 0), sh.id)
+                for sh in shares
+                if not (t.status == TASK_PICKED and int(sh.quantity_picked or 0) == 0)
+            ]
+        else:
+            parts = [(t.so_id, t.so_line_id, int(t.quantity_picked or 0), qty_to_pick, None)]
+        if t.status != TASK_PENDING:
+            # Cancellation and refund handle their own stock movements.
+            parts = [p for p in parts if p[0] not in settled]
+        qty_picked = sum(picked for _, _, picked, _, _ in parts)
 
         if t.status == TASK_PENDING:
             # Reservation only -- nothing physically moved.
@@ -1944,8 +2109,8 @@ def full_revert_batch(db, batch_id, username):
                     {"qty": qty_to_pick, "iid": t.item_id, "bid": t.bin_id},
                 )
             new_status = TASK_SKIPPED
-        elif t.status in (TASK_PICKED, TASK_SHORT):
-            # Physically moved qty_picked units; restore them.
+        else:
+            # PICKED / SHORT: physically moved qty_picked units; restore them.
             if qty_picked > 0:
                 add_inventory(
                     db,
@@ -1955,33 +2120,42 @@ def full_revert_batch(db, batch_id, username):
                     quantity=qty_picked,
                     lot_number=None,
                 )
-                write_audit_log(
-                    db,
-                    action_type=ACTION_SO_PICK_RELEASED,
-                    entity_type="SO",
-                    entity_id=t.so_id,
-                    user_id=username,
-                    warehouse_id=batch.warehouse_id,
-                    details={
-                        "pick_task_id": t.pick_task_id,
-                        "so_line_id": t.so_line_id,
-                        "item_id": t.item_id,
-                        "bin_id": t.bin_id,
-                        "quantity": qty_picked,
-                        "reason": "batch_cancel",
-                    },
-                )
+                for part_so_id, sol_id, picked, _, _ in parts:
+                    if picked <= 0:
+                        continue
+                    write_audit_log(
+                        db,
+                        action_type=ACTION_SO_PICK_RELEASED,
+                        entity_type="SO",
+                        entity_id=part_so_id,
+                        user_id=username,
+                        warehouse_id=batch.warehouse_id,
+                        details={
+                            "pick_task_id": t.pick_task_id,
+                            "so_line_id": sol_id,
+                            "item_id": t.item_id,
+                            "bin_id": t.bin_id,
+                            "quantity": picked,
+                            "reason": "batch_cancel",
+                        },
+                    )
             new_status = TASK_RELEASED if t.status == TASK_PICKED else TASK_SKIPPED
-        else:
-            # SKIPPED / RELEASED already terminal; allocation either
-            # never booked or already undone via revert flow.
-            continue
 
         # Whether the task was PENDING, PICKED, or SHORT, the create
-        # step booked qty_to_pick onto sol.quantity_allocated and the
+        # step booked the allocation onto sol.quantity_allocated and the
         # picked step may have bumped sol.quantity_picked. Undo both
-        # so the line returns to the pre-batch numbers.
-        if t.so_line_id is not None and (qty_to_pick > 0 or qty_picked > 0):
+        # so each line returns to the pre-batch numbers.
+        for part_so_id, sol_id, picked, allocated, share_id in parts:
+            if share_id is not None and picked > 0:
+                db.execute(
+                    text(
+                        "UPDATE wave_pick_breakdown SET quantity_picked = 0 "
+                        " WHERE id = :wid"
+                    ),
+                    {"wid": share_id},
+                )
+            if sol_id is None or (allocated <= 0 and picked <= 0):
+                continue
             db.execute(
                 text(
                     "UPDATE sales_order_lines "
@@ -1989,21 +2163,20 @@ def full_revert_batch(db, batch_id, username):
                     "       quantity_allocated = GREATEST(0, quantity_allocated - :alloc_qty) "
                     " WHERE so_line_id = :sol_id"
                 ),
-                {"picked_qty": qty_picked, "alloc_qty": qty_to_pick,
-                 "sol_id": t.so_line_id},
+                {"picked_qty": picked, "alloc_qty": allocated, "sol_id": sol_id},
             )
-            if qty_to_pick > 0:
+            if allocated > 0:
                 write_audit_log(
                     db,
                     action_type=ACTION_SO_ALLOCATION_RELEASED,
                     entity_type="SO",
-                    entity_id=t.so_id,
+                    entity_id=part_so_id,
                     user_id=username,
                     warehouse_id=batch.warehouse_id,
                     details={
                         "pick_task_id": t.pick_task_id,
-                        "so_line_id": t.so_line_id,
-                        "released_quantity": qty_to_pick,
+                        "so_line_id": sol_id,
+                        "released_quantity": allocated,
                         "reason": "batch_cancel",
                     },
                 )

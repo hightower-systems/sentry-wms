@@ -327,7 +327,7 @@ Revisit when:
 - **Category:** Logic
 - **Description:** POST /api/admin/settings updates `app_settings`
   without writing to audit_log. A compromised admin can silently flip
-  `allow_over_receipt` or `require_packing_before_shipping`.
+  `allow_over_receiving` or `require_packing_before_shipping`.
 - **Suggested fix:** `write_audit_log` before commit with the key,
   old value, and new value. Audit-log tamper resistance (V-025) now
   makes those records durable.

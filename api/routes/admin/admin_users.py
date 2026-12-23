@@ -36,6 +36,7 @@ from services.inventory_service import (
     RELEASE_SOURCE_ADJUSTMENT,
     RELEASE_SOURCE_CYCLE_COUNT,
 )
+from services.receiving_service import OVER_RECEIVING_KEY, get_over_receiving_policy
 from services.webhook_dispatcher.backorder_notifier import (
     dispatch_backorder_notification,
 )
@@ -682,6 +683,16 @@ def get_settings():
 @require_admin_or_page_permission("settings")
 @with_db
 def get_setting(setting_key):
+    if setting_key == OVER_RECEIVING_KEY:
+        # Return the value receiving enforces, including when nothing is
+        # saved, so every client (older handheld builds too) agrees with it.
+        policy = get_over_receiving_policy(g.db)
+        return jsonify({
+            "key": setting_key,
+            "value": "true" if policy.allowed else "false",
+            "conflict": policy.conflict,
+            "legacy_value": policy.legacy_value,
+        })
     row = g.db.execute(
         text("SELECT id, key, value FROM app_settings WHERE key = :key"),
         {"key": setting_key},
@@ -854,6 +865,59 @@ def list_pending_adjustments():
     })
 
 
+def _lock_bin_stock(db, item_id, bin_id):
+    """Every inventory row (one per lot) of an item in a bin, locked."""
+    return db.execute(
+        text(
+            "SELECT inventory_id, quantity_on_hand, updated_at FROM inventory"
+            " WHERE item_id = :iid AND bin_id = :bid"
+            " ORDER BY inventory_id FOR UPDATE"
+        ),
+        {"iid": item_id, "bid": bin_id},
+    ).fetchall()
+
+
+def _stale_count_reason(db, adj, stock):
+    """Why this cycle count adjustment can no longer be applied, or None.
+
+    ``stock`` is the locked result of _lock_bin_stock. Two checks, because
+    either alone misses a case: the quantity against the count's snapshot,
+    and updated_at against when the count was opened, which catches stock
+    that left and came back to the same number. updated_at also moves when
+    a unit is only reserved, so that can ask for a recount nobody strictly
+    needed. It cannot apply a wrong one.
+    """
+    count = db.execute(
+        text(
+            "SELECT ccl.expected_quantity, cc.created_at"
+            "  FROM cycle_counts cc"
+            "  JOIN cycle_count_lines ccl ON ccl.count_id = cc.count_id"
+            " WHERE cc.count_id = :cid AND ccl.item_id = :iid"
+        ),
+        {"cid": adj.cycle_count_id, "iid": adj.item_id},
+    ).fetchone()
+    guidance = (
+        "It stays pending: recount the bin, then reject this adjustment "
+        "and review the new count."
+    )
+    if count is None:
+        return f"The count line behind this adjustment is missing. {guidance}"
+
+    # The snapshot counts positive rows only (create_cycle_count).
+    on_hand = sum(s.quantity_on_hand for s in stock if s.quantity_on_hand > 0)
+    if on_hand != count.expected_quantity:
+        return (
+            f"The bin held {count.expected_quantity} when this count was "
+            f"opened and now holds {on_hand}. {guidance}"
+        )
+    if any(s.updated_at and s.updated_at > count.created_at for s in stock):
+        return (
+            "Stock for this item in the bin was moved or reserved after "
+            f"this count was opened. {guidance}"
+        )
+    return None
+
+
 @admin_bp.route("/adjustments/review", methods=["POST"])
 @require_auth
 @require_admin_or_page_permission("adjustments")
@@ -865,6 +929,9 @@ def review_adjustments(validated):
 
     approved = 0
     rejected = 0
+    # Stale counts, and deductions the bin can no longer cover, left PENDING
+    # for a recount.
+    held_for_recount = []
     # (warehouse_id, item_id, source) tuples this batch increased stock for.
     # A set, so approving two adjustments for the same item runs the backorder
     # matcher once rather than once per decision.
@@ -905,14 +972,44 @@ def review_adjustments(validated):
                 return jsonify({"error": "Cannot approve your own cycle count"}), 403
 
         if action == "approve":
-            # Apply the inventory adjustment
-            existing = g.db.execute(
-                text("SELECT inventory_id, quantity_on_hand FROM inventory WHERE item_id = :iid AND bin_id = :bid"),
-                {"iid": row.item_id, "bid": row.bin_id},
-            ).fetchone()
+            # Locked, so a pick or another approval cannot take the stock
+            # between this check and the write.
+            stock = _lock_bin_stock(g.db, row.item_id, row.bin_id)
+            if not stock and row.cycle_count_id:
+                # No row to lock: wait on add_inventory()'s lock for this
+                # item and bin, so stock being put here right now is seen.
+                g.db.execute(
+                    text("SELECT pg_advisory_xact_lock(:iid, :bid)"),
+                    {"iid": row.item_id, "bid": row.bin_id},
+                )
+                stock = _lock_bin_stock(g.db, row.item_id, row.bin_id)
+            existing = stock[0] if stock else None
 
+            # A count's variance is only true of the stock it was counted
+            # against. If the bin moved since, adding it applies the
+            # movement a second time.
+            if row.cycle_count_id:
+                stale = _stale_count_reason(g.db, row, stock)
+                if stale:
+                    held_for_recount.append({
+                        "adjustment_id": adj_id,
+                        "quantity_change": row.quantity_change,
+                        "quantity_on_hand": sum(s.quantity_on_hand for s in stock),
+                        "reason": stale,
+                    })
+                    continue
+
+            on_hand = existing.quantity_on_hand if existing else 0
+            if row.quantity_change < -on_hand:
+                held_for_recount.append({
+                    "adjustment_id": adj_id,
+                    "quantity_change": row.quantity_change,
+                    "quantity_on_hand": on_hand,
+                    "reason": "Insufficient stock for deduction. Recount the bin before approval.",
+                })
+                continue
             if existing:
-                new_qty = max(0, existing.quantity_on_hand + row.quantity_change)
+                new_qty = existing.quantity_on_hand + row.quantity_change
                 g.db.execute(
                     text("UPDATE inventory SET quantity_on_hand = :qty, updated_at = NOW() WHERE inventory_id = :inv_id"),
                     {"qty": new_qty, "inv_id": existing.inventory_id},
@@ -1098,7 +1195,7 @@ def review_adjustments(validated):
             event_type=event_type, payload=payload, warehouse_id=wid,
         )
 
-    return jsonify({"approved": approved, "rejected": rejected})
+    return jsonify({"approved": approved, "rejected": rejected, "held_for_recount": held_for_recount})
 
 
 # ── Direct Inventory Adjustments ─────────────────────────────────────────────

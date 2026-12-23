@@ -243,7 +243,7 @@ class TestReviewAdjustmentEmission:
         not the submitter."""
         adj_id = _insert_pending_adjustment(
             item_id=1,
-            bin_id=seed_data["staging_bin_id"],
+            bin_id=seed_data["storage_bin_ids"][0],  # seeded with item 1
             warehouse_id=seed_data["warehouse_id"],
             quantity_change=-3,
             reason_code="DAMAGE",
@@ -272,6 +272,25 @@ class TestReviewAdjustmentEmission:
         assert payload["applied_by_user_external_id"] == admin_ext
 
         _assert_payload_matches_schema("inventoryadjusted.completed", 1, payload)
+
+    def test_empty_bin_deduction_stays_pending_without_an_event(self, client, auth_headers, seed_data):
+        adj_id = _insert_pending_adjustment(
+            item_id=1, bin_id=seed_data["staging_bin_id"],
+            warehouse_id=seed_data["warehouse_id"], quantity_change=-3,
+        )
+        request_id = str(uuid.uuid4())
+        resp = client.post(
+            "/api/admin/adjustments/review",
+            json={"decisions": [{"adjustment_id": adj_id, "action": "approve"}]},
+            headers={**auth_headers, "X-Request-ID": request_id},
+        )
+        assert resp.status_code == 200
+        assert resp.get_json()["approved"] == 0
+        assert resp.get_json()["held_for_recount"][0]["adjustment_id"] == adj_id
+        assert _query_event_rows(request_id) == []
+        with get_raw_connection().cursor() as cur:
+            cur.execute("SELECT status FROM inventory_adjustments WHERE adjustment_id = %s", (adj_id,))
+            assert cur.fetchone()[0] == "PENDING"
 
     def test_reject_emits_zero_events(self, client, auth_headers, seed_data):
         """Rejected adjustments must not appear on the outbox."""
@@ -907,7 +926,7 @@ class TestIdempotentReplay:
     ):
         adj_id = _insert_pending_adjustment(
             item_id=1,
-            bin_id=seed_data["staging_bin_id"],
+            bin_id=seed_data["storage_bin_ids"][0],  # seeded with item 1
             warehouse_id=seed_data["warehouse_id"],
             quantity_change=-1,
             reason_code="CORRECTION",

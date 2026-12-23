@@ -2,6 +2,38 @@
 
 All notable changes to Sentry WMS will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Admin release, handheld cancellation and automatic batch replacement now
+  refuse to put shipped picks back into stock.
+- Cancelling a receiving session reverses its receipts together or leaves
+  them all unchanged if the free stock cannot cover the reversal.
+- Cycle count adjustments stay pending for recount when stock has changed
+  since the count opened.
+- A pick or short pick that takes more units than its bin holds is refused, and
+  nothing is recorded. The bin used to stop at zero while the
+  order was credited in full, which left phantom stock. The picker sees what
+  the bin holds and can short the pick to that number. A partial confirm on a
+  wave pick, which credited every order in full, is refused the same way.
+- **Allow over-receiving**. The Settings checkbox now controls what the
+  server enforces. The server used to read a different setting,
+  `allow_over_receipt`, that no page shows. Settings and the handheld now treat
+  an unset value as off, as the server already did. An `allow_over_receipt`
+  value still counts when it is the only one saved. If the two disagree,
+  over-receiving is blocked until an admin chooses in Settings. Saving other
+  settings no longer stores an over-receiving choice nobody made.
+
+### Deployment
+
+- No migration. Before updating the API, read both settings in each
+  environment. Where `allow_over_receiving` is `true` and `allow_over_receipt`
+  is not saved, receipts over the ordered quantity start being accepted.
+  Opening Settings and saving any change used to store `true`, so confirm the
+  value is intended. Update the API first, then admin and the handheld, outside
+  receiving hours.
+
 ## [v1.37.0] - 2026-08-20
 
 Sales orders open in place from any queue, a related-records tab, and admin tables that no longer hand a cell's state to the wrong record.

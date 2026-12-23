@@ -1,3 +1,5 @@
+import pytest
+
 from db_test_context import get_raw_connection
 
 
@@ -13,6 +15,38 @@ def _query_one(sql, params=None):
 def _query_val(sql, params=None):
     row = _query_one(sql, params)
     return row[0] if row else None
+
+
+def _set_over_receiving(current=None, legacy=None):
+    """Replace the saved over-receiving values; None leaves a key unset.
+
+    The seed saves allow_over_receiving=true, so tests set what they need.
+    """
+    cur = get_raw_connection().cursor()
+    cur.execute(
+        "DELETE FROM app_settings "
+        "WHERE key IN ('allow_over_receiving', 'allow_over_receipt')"
+    )
+    for key, value in (("allow_over_receiving", current), ("allow_over_receipt", legacy)):
+        if value is not None:
+            cur.execute("INSERT INTO app_settings (key, value) VALUES (%s, %s)", (key, value))
+    cur.close()
+
+
+# (allow_over_receiving, allow_over_receipt, allowed, conflict)
+OVER_RECEIVING_CASES = [
+    pytest.param("true", None, True, False, id="true"),
+    pytest.param("false", None, False, False, id="false"),
+    pytest.param(None, None, False, False, id="missing"),
+    pytest.param(None, "true", True, False, id="legacy-only-true"),
+    pytest.param(None, "false", False, False, id="legacy-only-false"),
+    pytest.param("true", "true", True, False, id="both-true"),
+    pytest.param("false", "false", False, False, id="both-false"),
+    pytest.param("true", "false", False, True, id="conflict-legacy-off"),
+    pytest.param("false", "true", False, True, id="conflict-legacy-on"),
+    pytest.param("yes", None, False, False, id="unrecognised"),
+    pytest.param("", None, False, False, id="empty"),
+]
 
 
 class TestPOLookup:
@@ -161,7 +195,8 @@ class TestReceiveItems:
         assert resp.status_code == 400
 
     def test_receive_over_receipt_blocked_by_default(self, client, auth_headers, seed_data):
-        # PO line 1 has 100 ordered. Receiving 110 is blocked unless allow_over_receipt=true.
+        # PO line 1 has 100 ordered. Receiving 110 is blocked when nothing is saved.
+        _set_over_receiving()
         payload = {
             "po_id": 1,
             "items": [{"item_id": 1, "quantity": 110, "bin_id": seed_data["staging_bin_id"]}],
@@ -181,6 +216,86 @@ class TestReceiveItems:
         }
         resp = client.post("/api/receiving/receive", json=payload)
         assert resp.status_code == 401
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# one over-receiving rule for the server, Settings and the handheld
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class TestOverReceivingSetting:
+    def _receive(self, client, headers, seed_data, quantity=110):
+        return client.post("/api/receiving/receive", json={
+            "po_id": 1,
+            "items": [{"item_id": 1, "quantity": quantity, "bin_id": seed_data["staging_bin_id"]}],
+        }, headers=headers)
+
+    @pytest.mark.parametrize("current,legacy,allowed,conflict", OVER_RECEIVING_CASES)
+    def test_receive_and_settings_agree(
+        self, client, auth_headers, seed_data, current, legacy, allowed, conflict,
+    ):
+        _set_over_receiving(current, legacy)
+
+        scanner = client.get("/api/receiving/over-receiving", headers=auth_headers)
+        assert scanner.status_code == 200
+        assert scanner.get_json() == {"value": "true" if allowed else "false"}
+        setting = client.get("/api/admin/settings/allow_over_receiving", headers=auth_headers)
+        assert setting.status_code == 200
+        assert setting.get_json() == {
+            "key": "allow_over_receiving",
+            "value": "true" if allowed else "false",
+            "conflict": conflict,
+            "legacy_value": legacy,
+        }
+
+        resp = self._receive(client, auth_headers, seed_data)
+        body = resp.get_json()
+        received = _query_val(
+            "SELECT quantity_received FROM purchase_order_lines WHERE po_id = 1 AND item_id = 1"
+        )
+        receipts = _query_val("SELECT COUNT(*) FROM item_receipts WHERE po_id = 1")
+        if allowed:
+            assert resp.status_code == 200, body
+            assert "Over-receipt on line 1" in body["warnings"][0]
+            assert (received, receipts) == (110, 1)
+        else:
+            assert resp.status_code == 400
+            assert "Over-receipt not allowed on line 1" in body["error"]
+            assert "'Allow over-receiving' in Settings" in body["error"]
+            assert "allow_over_receipt" not in body["error"]
+            assert ("disagree" in body["error"]) is conflict
+            assert (received, receipts) == (0, 0)
+
+    @pytest.mark.parametrize("current,legacy", [(None, None), ("false", None), ("true", "false")])
+    def test_exact_quantity_is_never_blocked(self, client, auth_headers, seed_data, current, legacy):
+        _set_over_receiving(current, legacy)
+        resp = self._receive(client, auth_headers, seed_data, quantity=100)
+        assert resp.status_code == 200, resp.get_json()
+        assert resp.get_json()["warnings"] == []
+
+    def test_reading_the_setting_saves_nothing(self, client, auth_headers):
+        _set_over_receiving(None, "true")
+        client.get("/api/admin/settings/allow_over_receiving", headers=auth_headers)
+        assert _query_val(
+            "SELECT COUNT(*) FROM app_settings WHERE key = 'allow_over_receiving'"
+        ) == 0
+
+    def test_toggle_controls_what_receiving_enforces(self, client, auth_headers, seed_data):
+        _set_over_receiving("false")
+        assert self._receive(client, auth_headers, seed_data).status_code == 400
+        saved = client.put("/api/admin/settings", json={
+            "settings": {"allow_over_receiving": "true"},
+        }, headers=auth_headers)
+        assert saved.status_code == 200
+        assert self._receive(client, auth_headers, seed_data).status_code == 200
+
+    def test_saving_both_keys_settles_a_conflict(self, client, auth_headers, seed_data):
+        _set_over_receiving("true", "false")
+        assert self._receive(client, auth_headers, seed_data).status_code == 400
+        client.put("/api/admin/settings", json={
+            "settings": {"allow_over_receiving": "true", "allow_over_receipt": "true"},
+        }, headers=auth_headers)
+        assert self._receive(client, auth_headers, seed_data).status_code == 200
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -258,6 +373,7 @@ class TestBatchedReceive:
 
     def test_batch_over_receipt_rolls_back_atomically(self, client, auth_headers, seed_data):
         bid = seed_data["staging_bin_id"]
+        _set_over_receiving("false")
         # Snapshot pre-call line state for items 1, 2, 3.
         before = {}
         for item_id in (1, 2, 3):
@@ -268,7 +384,7 @@ class TestBatchedReceive:
             )
 
         # Item 1 over-receives (ordered 100, request 150) with
-        # allow_over_receipt unset -> the handler returns 400 inside the
+        # allow_over_receiving off -> the handler returns 400 inside the
         # loop without committing, so the whole batch is rejected. Items
         # 2 and 3 are later in the batch and are never reached; none of
         # the three lines may change and no receipts may land.

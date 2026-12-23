@@ -26,6 +26,7 @@ export default function Settings() {
   const [settingsError, setSettingsError] = useState('');
   const [settingsSuccess, setSettingsSuccess] = useState('');
   const [receivingBins, setReceivingBins] = useState([]);
+  const [overReceiving, setOverReceiving] = useState({ conflict: false, hasLegacy: false });
 
   const hasUnsavedChanges = JSON.stringify(savedSettings) !== JSON.stringify(draftSettings);
 
@@ -60,16 +61,25 @@ export default function Settings() {
       api.get('/admin/settings/dashboard_bubble_origins'),
     ]).then(async (responses) => {
       const initial = {};
+      const overPolicy = { conflict: false, hasLegacy: false };
       for (const res of responses) {
         if (res?.ok) {
           const data = await res.json();
           initial[data.key] = data.value;
+          if (data.key === 'allow_over_receiving') {
+            overPolicy.conflict = data.conflict === true;
+            overPolicy.hasLegacy = data.legacy_value != null;
+          }
         }
       }
       // Set defaults for missing settings
       if (!('count_show_expected' in initial)) initial.count_show_expected = 'true';
       if (!('require_packing_before_shipping' in initial)) initial.require_packing_before_shipping = 'true';
-      if (!('allow_over_receiving' in initial)) initial.allow_over_receiving = 'true';
+      // Over-receiving stays off unless the server says otherwise. A conflict
+      // has no saved choice, so picking either value counts as a change.
+      if (!('allow_over_receiving' in initial)) initial.allow_over_receiving = 'false';
+      if (overPolicy.conflict) initial.allow_over_receiving = '';
+      setOverReceiving(overPolicy);
       if (!('default_receiving_bin' in initial)) initial.default_receiving_bin = '';
       if (!('require_count_approval_separation' in initial)) initial.require_count_approval_separation = 'false';
       // Picking-ticket / packing-slip branding. All default to empty so a
@@ -149,9 +159,19 @@ export default function Settings() {
     setSettingsSaving(true);
     setSettingsError('');
     setSettingsSuccess('');
-    const res = await api.put('/admin/settings', { settings: draftSettings });
+    const { allow_over_receiving: overValue, ...settings } = draftSettings;
+    // Save over-receiving only when it was changed here, so saving another
+    // setting cannot turn a default or a conflict into a stored choice.
+    const overChanged = overValue !== savedSettings.allow_over_receiving;
+    if (overChanged) {
+      settings.allow_over_receiving = overValue;
+      // Keep the older key in step, or the two would conflict.
+      if (overReceiving.hasLegacy) settings.allow_over_receipt = overValue;
+    }
+    const res = await api.put('/admin/settings', { settings });
     if (res?.ok) {
       setSavedSettings({ ...draftSettings });
+      if (overChanged) setOverReceiving((prev) => ({ ...prev, conflict: false }));
       setSettingsSuccess('Settings saved');
     } else {
       const data = await res?.json();
@@ -408,13 +428,18 @@ export default function Settings() {
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
             <input
               type="checkbox"
-              checked={toBool(draftSettings.allow_over_receiving)}
+              checked={draftSettings.allow_over_receiving === 'true'}
               onChange={(e) => updateDraft('allow_over_receiving', String(e.target.checked))}
             />
             Allow over-receiving
           </label>
         </div>
         <p className="settings-note">When enabled, users can receive more than the PO quantity (with a warning). When disabled, over-receiving is blocked.</p>
+        {overReceiving.conflict && (
+          <p className="settings-note" role="alert" style={{ color: 'var(--danger)' }}>
+            Two saved over-receiving settings disagree, so over-receiving is blocked. To allow it, check the box and save. To keep it blocked, check and uncheck the box, then save.
+          </p>
+        )}
       </div>
 
       {/* Mobile App Settings */}

@@ -3,15 +3,11 @@
 Mirrors the structure of sales_order_service.py: route handlers are
 thin, this module owns the multi-table reversal so the inventory walk,
 audit row, event emission, and PO status recompute share one
-transaction. The session-wide cancel path in api/routes/receiving.py
-(used by the mobile receive screen) is intentionally NOT consolidated
-here -- it predates the outbound event contract and operates on a list
-of receipt_ids in one tap, whereas record_unreceive targets a single
-receipt for the admin double-scan-undo flow.
+transaction. Handheld cancellation reverses all receipts atomically.
 """
 
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NamedTuple, Optional
 
 from flask import g, has_request_context
 from sqlalchemy import text
@@ -30,6 +26,38 @@ from services.events_service import (
     emit_event,
     get_user_external_id,
 )
+
+
+OVER_RECEIVING_KEY = "allow_over_receiving"
+# Older servers read this key. Settings and the handheld never wrote it,
+# but a value saved through the API still counts.
+LEGACY_OVER_RECEIVING_KEY = "allow_over_receipt"
+
+
+class OverReceivingPolicy(NamedTuple):
+    allowed: bool
+    # Both keys are saved and only one of them allows over-receiving.
+    conflict: bool
+    legacy_value: Optional[str]
+
+
+def get_over_receiving_policy(db) -> OverReceivingPolicy:
+    """Whether a receipt may exceed the quantity ordered.
+
+    Allowed only when a value is saved and every saved value is "true".
+    Unset, unrecognised and conflicting values all refuse.
+    """
+    rows = db.execute(
+        text("SELECT key, value FROM app_settings WHERE key IN (:key, :legacy_key)"),
+        {"key": OVER_RECEIVING_KEY, "legacy_key": LEGACY_OVER_RECEIVING_KEY},
+    ).fetchall()
+    values = {r.key: r.value for r in rows}
+    answers = {value == "true" for value in values.values()}
+    return OverReceivingPolicy(
+        allowed=answers == {True},
+        conflict=len(answers) > 1,
+        legacy_value=values.get(LEGACY_OVER_RECEIVING_KEY),
+    )
 
 
 class UnreceiveError(Exception):
@@ -108,12 +136,35 @@ def recompute_po_status(db, po_id: int) -> str:
     return new_status
 
 
+def lock_stock_for_receipts(db, receipt_ids: list) -> None:
+    """Lock the stock that reversing several receipts may touch.
+
+    For callers that run record_unreceive more than once per transaction.
+    Each run writes an audit row, and that insert locks the audit chain
+    until commit; waiting for the next receipt's stock while holding it
+    would deadlock with any stock move that audits last. Call this once
+    the PO is locked, before the first run.
+    """
+    db.execute(
+        text(
+            "SELECT inventory_id FROM inventory "
+            " WHERE (item_id, warehouse_id) IN ("
+            "       SELECT item_id, warehouse_id FROM item_receipts "
+            "        WHERE receipt_id = ANY(:rids)) "
+            " ORDER BY inventory_id "
+            " FOR UPDATE"
+        ),
+        {"rids": receipt_ids},
+    )
+
+
 def record_unreceive(
     db,
     *,
     receipt_id: int,
     username: str,
     reason: Optional[str] = None,
+    source: str = "admin_unreceive",
 ) -> Dict[str, Any]:
     """Reverse a single PO receipt.
 
@@ -138,6 +189,14 @@ def record_unreceive(
     Returns dict with receipt_id, po_id, po_status (post-recompute),
     quantity_reversed, and per-bin decrement list for the audit.
     """
+    db.execute(
+        text(
+            "SELECT po_id FROM purchase_orders "
+            " WHERE po_id = (SELECT po_id FROM item_receipts WHERE receipt_id = :rid) "
+            " FOR UPDATE"
+        ),
+        {"rid": receipt_id},
+    )
     receipt = db.execute(
         text(
             "SELECT receipt_id, external_id, po_id, po_line_id, "
@@ -204,9 +263,10 @@ def record_unreceive(
             "       GREATEST(0, quantity_on_hand - quantity_allocated) AS avail "
             "  FROM inventory "
             " WHERE item_id = :iid AND bin_id = :bid AND warehouse_id = :wid "
-            " FOR UPDATE"
+            " ORDER BY (lot_number IS NOT DISTINCT FROM :lot) DESC, inventory_id LIMIT 1 FOR UPDATE"
         ),
         {
+            "lot": receipt.lot_number,
             "iid": receipt.item_id,
             "bid": receipt.bin_id,
             "wid": receipt.warehouse_id,
@@ -233,15 +293,16 @@ def record_unreceive(
                 "       GREATEST(0, quantity_on_hand - quantity_allocated) AS avail "
                 "  FROM inventory "
                 " WHERE item_id = :iid AND warehouse_id = :wid "
-                "   AND bin_id <> :origbid "
+                "   AND inventory_id IS DISTINCT FROM :origid "
                 "   AND quantity_on_hand - quantity_allocated > 0 "
-                " ORDER BY (quantity_on_hand - quantity_allocated) DESC, bin_id ASC "
+                " ORDER BY (bin_id = :origbid) DESC, (quantity_on_hand - quantity_allocated) DESC, inventory_id "
                 " FOR UPDATE"
             ),
             {
                 "iid": receipt.item_id,
                 "wid": receipt.warehouse_id,
                 "origbid": receipt.bin_id,
+                "origid": orig.inventory_id if orig else None,
             },
         ).fetchall()
         for inv in other_invs:
@@ -312,7 +373,7 @@ def record_unreceive(
         user_id=username,
         warehouse_id=receipt.warehouse_id,
         details={
-            "source": "admin_unreceive",
+            "source": source,
             "receipt_id": receipt_id,
             "receipt_external_id": str(receipt.external_id),
             "po_line_id": receipt.po_line_id,
