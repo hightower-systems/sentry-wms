@@ -40,9 +40,10 @@ is strictly greater than the last `event_id` successfully applied.
 Use `source_txn_id` only for correlation / tracing, never for
 "have I seen this before" checks.
 
-Per Sentry's polling contract, `event_id` is server-generated
-`BIGSERIAL` and the outbox's deferred `visible_at` trigger keeps
-readers ordering on `(visible_at, event_id)` in commit order even
-when BIGSERIAL allocates event_ids out of commit order. Dedupe on
+`event_id` is server-generated and final at COMMIT. The outbox's
+deferred trigger replaces the id of any transaction that commits after
+a later id was allocated, so ids follow commit order and a cursor
+cannot pass an event that has yet to commit (migration 086). Dedupe on
 `event_id` is therefore sound against both replay and out-of-order
-emission.
+emission. For events skipped before that migration see the
+[catch-up runbook](../runbooks/event-commit-order.md).

@@ -5,9 +5,9 @@
 #
 # Runs once during postgres image first-init via
 # /docker-entrypoint-initdb.d/. Idempotent on a single first-init
-# run; existing volumes need `docker compose down -v` to re-trigger.
+# run. For existing volumes see docs/deployment.md.
 
 set -e
 
-psql -U "$POSTGRES_USER" -d sentry_test -f /seed-data/schema-for-test-db.sql
+psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d sentry_test -f /seed-data/schema-for-test-db.sql
 echo "v1.7.0 test-db init: schema.sql loaded into sentry_test"

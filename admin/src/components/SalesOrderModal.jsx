@@ -1,3 +1,4 @@
+import ReopenSale from './ReopenSale.jsx';
 import { Fragment, useState, useEffect } from 'react';
 import { api } from '../api.js';
 import { formatDateOnly } from '../utils/date.js';
@@ -5,6 +6,7 @@ import { shipMethodDisplay } from '../utils/shipMethod.js';
 import { useAuth } from '../auth.jsx';
 import Modal from './Modal.jsx';
 import StatusTag from './StatusTag.jsx';
+import CancelledPickReview from './CancelledPickReview.jsx';
 import CreateRmaModal from './CreateRmaModal.jsx';
 
 const EDITABLE_STATUS_OPTIONS = ['OPEN', 'PICKED', 'PACKED', 'SHIPPED', 'CANCELLED', 'REFUNDED'];
@@ -1063,7 +1065,7 @@ export default function SalesOrderModal({ soId, mode = 'view', onClose, onChange
 
   async function cancelSO() {
     setEditError('');
-    const res = await api.post(`/admin/sales-orders/${editing.so_id}/cancel`, {});
+    const res = await api.post(`/admin/sales-orders/${editing.so_id}/cancel`, { reopen_log_id: editing.reopen_log_id });
     if (res?.ok) {
       setConfirmCancel(false);
       setEditing(null);
@@ -1243,6 +1245,15 @@ export default function SalesOrderModal({ soId, mode = 'view', onClose, onChange
               </div>
             </div>
           </section>
+
+          <ReopenSale key={selectedSO.cancel_log_id} order={selectedSO} lines={soLines}
+            onSaved={message => { closeSOModal(); onChanged?.({ message }); }} />
+          <CancelledPickReview reopenId={selectedSO.reopen_log_id} key={selectedSO.so_id} orderId={selectedSO.so_id} lines={soLines}
+            onSaved={async () => {
+              const loaded = await loadSOIntoModal(selectedSO.so_id);
+              if (loaded) onChanged?.();
+              return loaded;
+            }} />
 
           <section className="section" style={{ marginBottom: 0 }}>
             <div className="section-title">Line Items</div>
@@ -1431,7 +1442,8 @@ export default function SalesOrderModal({ soId, mode = 'view', onClose, onChange
                   value={editForm.status}
                   onChange={(e) => setEditForm({ ...editForm, status: e.target.value })}
                 >
-                  {EDITABLE_STATUS_OPTIONS.map((s) => (
+                  {EDITABLE_STATUS_OPTIONS.filter(s => !['CANCELLED', 'REFUNDED'].includes(editing.status)
+                    || ['CANCELLED', 'REFUNDED'].includes(s)).map((s) => (
                     <option key={s} value={s}>{s}</option>
                   ))}
                 </select>
@@ -1753,7 +1765,7 @@ export default function SalesOrderModal({ soId, mode = 'view', onClose, onChange
         >
           <p style={{ fontSize: 13 }}>
             Cancel this order? It will no longer appear in picking/shipping queues.
-            This action cannot be undone from the UI.
+            Picked units stay off the shelf until you confirm their physical return in the cancelled order details.
           </p>
         </Modal>
       )}

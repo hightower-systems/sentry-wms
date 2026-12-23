@@ -1,3 +1,4 @@
+import { csvRow } from '../utils/csv.js';
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../api.js';
@@ -310,23 +311,18 @@ export default function PurchaseOrders() {
   // an exported CSV slots directly into that workflow.
   function exportPOCsv() {
     if (!selectedPO || poLines.length === 0) return;
-    const csvEscape = (v) => {
-      if (v == null) return '';
-      const s = String(v);
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
     const headers = ['SKU', 'Item Name', 'Ordered', 'Received', 'Variance'];
     const lines = [headers.join(',')];
     for (const l of poLines) {
       const ordered = l.quantity_ordered || 0;
       const received = l.quantity_received || 0;
-      lines.push([
-        csvEscape(l.sku),
-        csvEscape(l.item_name),
-        csvEscape(ordered),
-        csvEscape(received),
-        csvEscape(ordered - received),
-      ].join(','));
+      lines.push(csvRow([
+        l.sku,
+        l.item_name,
+        ordered,
+        received,
+        ordered - received,
+      ]));
     }
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);

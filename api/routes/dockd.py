@@ -367,17 +367,38 @@ def get_item(barcode):
 _SHIP_ENDPOINT = "ship"
 
 
-def _replay_response(cached_row, headers=None):
-    """Return the cached ship response with X-Idempotent-Replay: true.
-    Used both by the warm-cache short-circuit (step 0) and by the
-    racing-peer-committed branch inside the transaction."""
-    extra = {"X-Idempotent-Replay": "true"}
-    if headers:
-        extra.update(headers)
+def _replay_response(row, so_number, endpoint, body_hash):
+    """Authorize the original order again, including after a peer commits."""
+    token = g.current_token
+    current_hash = g.db.execute(
+        text(
+            """
+            SELECT t.token_hash
+              FROM wms_tokens t
+              JOIN sales_orders so ON so.warehouse_id = ANY(t.warehouse_ids)
+             WHERE t.token_id = :token_id AND t.status = 'active'
+               AND t.revoked_at IS NULL AND t.expires_at > clock_timestamp()
+               AND 'dockd.dispatch' = ANY(t.endpoints)
+               AND so.so_number = :original AND so.warehouse_id = ANY(:wh_ids)
+            """
+        ),
+        {"token_id": token["token_id"], "original": row.cached_so_number,
+         "wh_ids": list(token.get("warehouse_ids") or [])},
+    ).scalar()
+    if current_hash is None or current_hash != token["token_hash"]:
+        return _err("not_found", "order not found", 404)
+    if (row.cached_so_number != so_number or row.endpoint != endpoint
+            or row.request_body_sha256 != body_hash):
+        return _err(
+            "idempotency_key_reused_with_different_body",
+            "idempotency_key was previously used with a different body, order or endpoint",
+            409,
+        )
+    g._dockd_replay_hit = True
     return _draft_response(
-        cached_row.response_body,
-        cached_row.response_status,
-        extra_headers=extra,
+        row.response_body,
+        row.response_status,
+        extra_headers={"X-Idempotent-Replay": "true"},
     )
 
 
@@ -451,21 +472,8 @@ def ship_order(so_number):
         ),
         {"token_id": token_id, "key": idempotency_key_str},
     ).fetchone()
-    if cached is not None:
-        if cached.endpoint != _SHIP_ENDPOINT or cached.request_body_sha256 != body_hash:
-            return _err(
-                "idempotency_key_reused_with_different_body",
-                "idempotency_key was previously used with a different body or endpoint",
-                409,
-            )
-        if cached.response_body is None:
-            # Sentinel row from a still-in-flight peer; fall through to the
-            # explicit-transaction path which will block on the ON CONFLICT
-            # path until the peer commits or aborts.
-            pass
-        else:
-            g._dockd_replay_hit = True
-            return _replay_response(cached)
+    if cached is not None and cached.response_body is not None:
+        return _replay_response(cached, so_number, _SHIP_ENDPOINT, body_hash)
 
     # Resolve operator BEFORE the transaction so an unknown operator
     # doesn't claim a sentinel row that then gets rolled back.
@@ -527,7 +535,7 @@ def ship_order(so_number):
         peer = g.db.execute(
             text(
                 """
-                SELECT endpoint, request_body_sha256, response_body, response_status
+                SELECT endpoint, request_body_sha256, response_body, response_status, so_number AS cached_so_number
                   FROM dockd_idempotency
                  WHERE token_id = :token_id AND idempotency_key = :key
                 """
@@ -544,14 +552,7 @@ def ship_order(so_number):
                 "could not claim idempotency sentinel; retry",
                 503,
             )
-        if peer.endpoint != _SHIP_ENDPOINT or peer.request_body_sha256 != body_hash:
-            return _err(
-                "idempotency_key_reused_with_different_body",
-                "idempotency_key was previously used with a different body or endpoint",
-                409,
-            )
-        g._dockd_replay_hit = True
-        return _replay_response(peer)
+        return _replay_response(peer, so_number, _SHIP_ENDPOINT, body_hash)
 
     # Step 2: SELECT ... FOR UPDATE on sales_orders.
     if not token_warehouse_ids:
@@ -756,7 +757,7 @@ def void_ship(so_number):
     cached = g.db.execute(
         text(
             """
-            SELECT endpoint, request_body_sha256, response_body, response_status
+            SELECT endpoint, request_body_sha256, response_body, response_status, so_number AS cached_so_number
               FROM dockd_idempotency
              WHERE token_id = :token_id AND idempotency_key = :key
              LIMIT 1
@@ -764,16 +765,8 @@ def void_ship(so_number):
         ),
         {"token_id": token_id, "key": idempotency_key_str},
     ).fetchone()
-    if cached is not None:
-        if cached.endpoint != _VOID_ENDPOINT or cached.request_body_sha256 != body_hash:
-            return _err(
-                "idempotency_key_reused_with_different_body",
-                "idempotency_key was previously used with a different body or endpoint",
-                409,
-            )
-        if cached.response_body is not None:
-            g._dockd_replay_hit = True
-            return _replay_response(cached)
+    if cached is not None and cached.response_body is not None:
+        return _replay_response(cached, so_number, _VOID_ENDPOINT, body_hash)
 
     operator_external_id = get_user_external_id(g.db, body.operator_username)
     if operator_external_id is None:
@@ -826,7 +819,7 @@ def void_ship(so_number):
         peer = g.db.execute(
             text(
                 """
-                SELECT endpoint, request_body_sha256, response_body, response_status
+                SELECT endpoint, request_body_sha256, response_body, response_status, so_number AS cached_so_number
                   FROM dockd_idempotency
                  WHERE token_id = :token_id AND idempotency_key = :key
                 """
@@ -840,14 +833,7 @@ def void_ship(so_number):
                 "could not claim idempotency sentinel; retry",
                 503,
             )
-        if peer.endpoint != _VOID_ENDPOINT or peer.request_body_sha256 != body_hash:
-            return _err(
-                "idempotency_key_reused_with_different_body",
-                "idempotency_key was previously used with a different body or endpoint",
-                409,
-            )
-        g._dockd_replay_hit = True
-        return _replay_response(peer)
+        return _replay_response(peer, so_number, _VOID_ENDPOINT, body_hash)
 
     if not token_warehouse_ids:
         g.db.rollback()

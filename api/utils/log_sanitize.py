@@ -44,6 +44,9 @@ def _scrub_one_url(match: "re.Match") -> str:
     original = match.group(0)
     try:
         parsed = urlparse(original)
+        # urllib validates the port lazily. Never let a malformed diagnostic
+        # turn a reported connector failure into a retry.
+        port = parsed.port
     except Exception:
         return "***REDACTED-URL***"
 
@@ -51,8 +54,8 @@ def _scrub_one_url(match: "re.Match") -> str:
 
     if parsed.username or parsed.password:
         netloc = parsed.hostname or ""
-        if parsed.port:
-            netloc = f"{netloc}:{parsed.port}"
+        if port is not None:
+            netloc = f"{netloc}:{port}"
         parsed = parsed._replace(netloc=netloc)
         changed = True
 

@@ -11,8 +11,7 @@ point; this file focuses on the service-level invariants:
   pending pick_tasks deleted, pick_batch_orders dropped. (PICKING was
   retired in mig 060; the "in batch" signal is now allocation state
   on the OPEN SO rather than a distinct status.)
-- PICKED / PACKED unwind: inventory.quantity_on_hand on the default
-  receiving bin increments by quantity_picked per line; sales_order_lines
+- PICKED / PACKED unwind: picked units stay on hold until confirmed; sales_order_lines
   reset quantity_picked / quantity_packed = 0 and status = 'PENDING';
   PICKED pick_tasks rows STAY (audit trail).
 - One audit_log row per real cancel; idempotent re-cancel writes none.
@@ -228,7 +227,7 @@ class TestOpenWithAllocation:
 
 
 class TestPickedStatus:
-    def test_picked_restores_to_default_receiving_bin(self, _db_transaction):
+    def test_picked_stays_off_shelf_until_confirmed(self, _db_transaction):
         from services.sales_order_service import cancel_sales_order
         db = _db_transaction
         _ensure_user("op")
@@ -243,21 +242,22 @@ class TestPickedStatus:
 
         cancel_sales_order(db, so_id=so_id, source="admin", username="op")
 
-        # quantity_on_hand at receiving bin should now be 2.
+        # No operator count was submitted.
         on_hand, allocated = db.execute(
             sa_text("SELECT quantity_on_hand, quantity_allocated FROM inventory "
                     "WHERE item_id = :i AND bin_id = 1"),
             {"i": item_id},
         ).fetchone()
-        assert on_hand == 2
+        assert on_hand == 0
         assert allocated == 0
 
         # sales_order_lines reset.
         line = db.execute(
-            sa_text("SELECT quantity_picked, quantity_packed, status "
+            sa_text("SELECT quantity_picked, quantity_packed, quantity_unconfirmed, status "
                     "FROM sales_order_lines WHERE so_line_id = :s"),
             {"s": sol_id},
         ).fetchone()
+        assert line.quantity_unconfirmed == 2
         assert line.quantity_picked == 0
         assert line.quantity_packed == 0
         assert line.status == "PENDING"
@@ -276,7 +276,7 @@ class TestPickedStatus:
 
 
 class TestPackedStatus:
-    def test_packed_restores_and_resets_packed_qty(self, _db_transaction):
+    def test_packed_holds_and_resets_packed_qty(self, _db_transaction):
         from services.sales_order_service import cancel_sales_order
         db = _db_transaction
         _ensure_user("op")
@@ -295,13 +295,13 @@ class TestPackedStatus:
                     "WHERE item_id = :i AND bin_id = 1"),
             {"i": item_id},
         ).fetchone()
-        # Receiving bin was 5 + 3 = 8 after cancel.
-        assert on_hand == 8
+        assert on_hand == 5
         line = db.execute(
-            sa_text("SELECT quantity_picked, quantity_packed, status "
+            sa_text("SELECT quantity_picked, quantity_packed, quantity_unconfirmed, status "
                     "FROM sales_order_lines WHERE so_line_id = :s"),
             {"s": sol_id},
         ).fetchone()
+        assert line.quantity_unconfirmed == 3
         assert line.quantity_picked == 0
         assert line.quantity_packed == 0
         assert line.status == "PENDING"

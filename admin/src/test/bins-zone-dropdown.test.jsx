@@ -102,3 +102,36 @@ describe('Bin create Zone dropdown (issue #99)', () => {
     expect(body.zone_id).toBe(3);
   });
 });
+
+it('exports only bin fields across pages and preserves the CSV cell boundaries', async () => {
+  apiGetMock.mockImplementation((path) => {
+    if (!path.startsWith('/admin/bins')) return jsonResponse({ zones: [] });
+    const page = Number(new URL(path, 'http://fixture.invalid').searchParams.get('page'));
+    return jsonResponse({ bins: [{ bin_id: page, warehouse_id: 1, bin_code: 'Shelf ' + page,
+      description: page === 1 ? '=fixture' : 'Box, "large"', token: 'private-fixture' }],
+      page, pages: 2, total: 2 });
+  });
+  const view = render(<MemoryRouter><Bins /></MemoryRouter>);
+  await view.findByText('Shelf 1');
+  let csv;
+  const original = globalThis.Blob;
+  vi.stubGlobal('Blob', class extends original {
+    constructor(parts, options) { super(parts, options); csv = parts.join(''); }
+  });
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:fixture'; }
+    static revokeObjectURL() {}
+  });
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  try {
+    fireEvent.click(view.getAllByText('Export CSV')[0]);
+    await waitFor(() => expect(click).toHaveBeenCalled());
+    expect(csv).toContain('Shelf 2');
+    expect(csv).toContain('"\'=fixture"');
+    expect(csv).toContain('"Box, ""large"""');
+    expect(csv).not.toContain('private-fixture');
+  } finally {
+    click.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});

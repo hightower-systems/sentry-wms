@@ -56,7 +56,8 @@ export default function SalesOrders() {
 
   async function loadOrders() {
     const qp = new URLSearchParams({ page: String(page), per_page: '50' });
-    if (statusFilter !== 'All') qp.set('status', statusFilter);
+    if (statusFilter === 'held') qp.set('unconfirmed_picks', 'true');
+    else if (statusFilter !== 'All') qp.set('status', statusFilter);
     if (search) qp.set('q', search);
     // Returns (RMAs) + refunds (credit memos) live on the Returns page, not
     // the sales ledger.
@@ -117,6 +118,7 @@ export default function SalesOrders() {
       <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
         <label style={{ fontSize: 13, color: 'var(--text-secondary)' }}>Status:</label>
         <select className="form-select" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }} style={{ width: 160 }}>
+          <option value="held">Awaiting physical return</option>
           {STATUS_OPTIONS.map((s) => <option key={s} value={s}>{s}</option>)}
         </select>
         <input

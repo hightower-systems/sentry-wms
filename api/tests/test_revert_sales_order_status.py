@@ -1068,9 +1068,13 @@ class TestReleaseDecrementsAllocated:
         # Re-create a batch for the same SO. Pre-fix this would create
         # a batch with zero pick_tasks; post-fix it should allocate the
         # line again and produce exactly one pick_task for qty=2.
-        result = create_pick_batch(
-            db, so_identifiers=[so_num], warehouse_id=1, username="op",
-        )
+        # The service commits. Give it the fixture's savepoint-bound session,
+        # so the synthetic item cannot escape the outer test transaction.
+        from models.database import SessionLocal
+        with SessionLocal() as session:
+            result = create_pick_batch(
+                session, so_identifiers=[so_num], warehouse_id=1, username="op",
+            )
 
         # The batch should carry the SO and one pick_task for qty 2.
         assert result["total_items"] == 2

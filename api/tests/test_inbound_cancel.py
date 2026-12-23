@@ -246,3 +246,65 @@ class TestInboundCancel:
                  version="2026-05-08T11:00:00Z", status="CANCELLED")
         broken = _query("SELECT verify_audit_log_chain()")[0][0]
         assert broken is None
+
+
+def test_picked_cancel_holds_until_counted(client, scenario, auth_headers):
+    from tests.test_cancel_sales_order_service import _insert_item, _insert_so_line
+
+    def push(hour, status):
+        return _push_so(client, scenario["plaintext"], external_id="SO-HOLD",
+                        version=f"2026-05-08T{hour}:00:00Z", status=status)
+
+    canonical = push(10, "OPEN").get_json()["canonical_id"]
+    order = _query("UPDATE sales_orders SET status='PICKED' WHERE external_id=%s RETURNING so_id",
+                   (canonical,))[0][0]
+    item = _insert_item()
+    line = _insert_so_line(order, item, qty_picked=2, status="PICKED")
+    for hour in (11, 12):
+        assert push(hour, "CANCELLED").status_code == 201
+        assert _query("SELECT quantity_on_hand FROM inventory WHERE item_id=%s", (item,)) == []
+        assert _query("SELECT quantity_unconfirmed FROM sales_order_lines WHERE so_line_id=%s",
+                      (line,)) == [(2,)]
+    assert push(13, "OPEN").status_code == 409
+    assert _query("SELECT status FROM sales_orders WHERE so_id=%s", (order,)) == [("CANCELLED",)]
+
+
+def test_resend_after_reopen(client, scenario, auth_headers):
+    from tests.test_cancel_sales_order_service import _insert_item, _insert_so_line
+
+    def push(hour, status):
+        return _push_so(client, scenario["plaintext"], external_id="SO-RESEND",
+                        version=f"2026-05-08T{hour}:00:00Z", status=status)
+
+    canonical = push(10, "OPEN").get_json()["canonical_id"]
+    order = _query("SELECT so_id FROM sales_orders WHERE external_id=%s", (canonical,))[0][0]
+    item = _insert_item()
+    _insert_so_line(order, item)
+    _query("INSERT INTO inventory(item_id,bin_id,warehouse_id,quantity_on_hand) VALUES (%s,3,1,3)", (item,))
+    assert push(12, "CANCELLED").status_code == 201
+    url = f"/api/admin/sales-orders/{order}"
+    token = client.get(url, headers=auth_headers).get_json()["sales_order"]["cancel_log_id"]
+    assert client.post(url + "/reopen", headers=auth_headers, json={"cancel_log_id": token}).status_code == 200
+    assert push(12, "CANCELLED").status_code == 200
+    assert push(11, "CANCELLED").status_code == 409
+    assert push(13, "OPEN").status_code == 201
+    assert _query("SELECT status FROM sales_orders WHERE so_id=%s", (order,)) == [('OPEN',)]
+    assert _query("SELECT quantity_allocated FROM inventory WHERE item_id=%s", (item,)) == [(2,)]
+    assert push(14, "CANCELLED").status_code == 201
+    assert _query("SELECT quantity_allocated FROM inventory WHERE item_id=%s", (item,)) == [(0,)]
+
+
+@pytest.mark.parametrize("status,allocated,picked", [("PICKED", 2, 2), ("OPEN", 2, 0)])
+def test_refund_requires_resolution_of_stock_claims(client, scenario, status, allocated, picked):
+    from tests.test_cancel_sales_order_service import _insert_item, _insert_so_line
+
+    token = scenario["plaintext"]
+    created = _push_so(client, token, external_id="HELD", version="2026-05-08T10:00:00Z", status="OPEN")
+    sid = _query("SELECT so_id FROM sales_orders WHERE external_id=%s",
+                 (created.get_json()["canonical_id"],))[0][0]
+    _query("UPDATE sales_orders SET status=%s WHERE so_id=%s", (status, sid))
+    _insert_so_line(sid, _insert_item(), qty_allocated=allocated, qty_picked=picked)
+    response = _push_so(client, token, external_id="HELD", version="2026-05-08T11:00:00Z", status="REFUNDED")
+    assert response.status_code == 409
+    assert _query("SELECT s.status,l.quantity_allocated,l.quantity_picked FROM sales_orders s"
+                  " JOIN sales_order_lines l USING(so_id) WHERE s.so_id=%s", (sid,)) == [(status, allocated, picked)]

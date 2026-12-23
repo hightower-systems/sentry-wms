@@ -1,3 +1,4 @@
+import { csvRow } from '../utils/csv.js';
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../api.js';
@@ -61,24 +62,19 @@ export default function Bins() {
         p += 1;
       }
       const headers = ['bin_code','bin_barcode','zone','warehouse_id','bin_type','aisle','pick_sequence','putaway_sequence','description'];
-      const csvEscape = (v) => {
-        if (v == null) return '';
-        const s = String(v);
-        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-      };
       const lines = [headers.join(',')];
       for (const b of all) {
-        lines.push([
-          csvEscape(b.bin_code),
-          csvEscape(b.bin_barcode),
-          csvEscape(b.zone_name || b.zone || ''),
-          csvEscape(b.warehouse_id ?? warehouseId),
-          csvEscape(b.bin_type),
-          csvEscape(b.aisle ?? ''),
-          csvEscape(b.pick_sequence ?? ''),
-          csvEscape(b.putaway_sequence ?? ''),
-          csvEscape(b.description ?? ''),
-        ].join(','));
+        lines.push(csvRow([
+          b.bin_code,
+          b.bin_barcode,
+          b.zone_name || b.zone || '',
+          b.warehouse_id ?? warehouseId,
+          b.bin_type,
+          b.aisle ?? '',
+          b.pick_sequence ?? '',
+          b.putaway_sequence ?? '',
+          b.description ?? '',
+        ]));
       }
       const csv = lines.join('\n');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });

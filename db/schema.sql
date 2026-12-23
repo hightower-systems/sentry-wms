@@ -107,12 +107,15 @@ CREATE TABLE inventory (
     bin_id INT NOT NULL REFERENCES bins(bin_id),
     warehouse_id INT NOT NULL REFERENCES warehouses(warehouse_id),
     quantity_on_hand INT NOT NULL DEFAULT 0,
-    quantity_allocated INT NOT NULL DEFAULT 0,  -- reserved for open orders
+    quantity_allocated INT NOT NULL DEFAULT 0,  -- includes count holds
     -- quantity_available is computed in queries: (quantity_on_hand - quantity_allocated)
     lot_number VARCHAR(50),
     expiry_date DATE,
     last_counted_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ DEFAULT NOW(),
+    quantity_count_hold INT NOT NULL DEFAULT 0,
+    CONSTRAINT inventory_pick_count_hold CHECK (quantity_count_hold = 0 OR
+        (quantity_count_hold > 0 AND quantity_count_hold <= quantity_allocated)),
     UNIQUE(item_id, bin_id, lot_number)
 );
 
@@ -179,6 +182,29 @@ CREATE TABLE item_receipts (
     received_at TIMESTAMPTZ DEFAULT NOW(),
     notes VARCHAR(500),
     external_id UUID UNIQUE NOT NULL
+);
+
+-- mig 085: one row per keyed receive, committed with its receipts. Not pruned.
+CREATE TABLE receiving_commands (
+    idempotency_key UUID PRIMARY KEY,
+    po_id INT NOT NULL REFERENCES purchase_orders(po_id),
+    request_sha256 CHAR(64) NOT NULL,
+    response JSONB,  -- NULL only inside the transaction that claims the key
+    created_by VARCHAR(100) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- mig 085: the item_receipts row as it stood when a PO receipt was reversed.
+CREATE TABLE receipt_reversals (
+    receipt_id INT PRIMARY KEY,  -- no FK: the live receipt is gone
+    po_id INT NOT NULL REFERENCES purchase_orders(po_id),
+    receipt JSONB NOT NULL,
+    source VARCHAR(20) NOT NULL,
+    bin_decrements JSONB NOT NULL,
+    stock_moved BOOLEAN NOT NULL,
+    reason VARCHAR(500),
+    reversed_by VARCHAR(100) NOT NULL,
+    reversed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- ============================================================
@@ -337,7 +363,10 @@ CREATE TABLE sales_order_lines (
     -- mig 072: denormalised received count for a return SO's lines (goods
     -- back against the <orig>-RMA). 0 on ordinary sale lines. Mirrors
     -- purchase_order_lines.quantity_received.
-    quantity_received INT NOT NULL DEFAULT 0
+    quantity_received INT NOT NULL DEFAULT 0,
+    -- 083. NULL returned means no physical confirmation yet.
+    quantity_unconfirmed INT NOT NULL DEFAULT 0 CHECK (quantity_unconfirmed >= 0),
+    quantity_cancel_returned INT CHECK (quantity_cancel_returned >= 0)
 );
 
 -- mig 072: item_receipts -> return-SO foreign keys. item_receipts is declared
@@ -769,6 +798,8 @@ CREATE INDEX ix_purchase_orders_warehouse ON purchase_orders(warehouse_id);
 -- (see mig 078).
 CREATE INDEX ix_purchase_order_lines_po_item ON purchase_order_lines(po_id, item_id);
 CREATE INDEX ix_sales_orders_warehouse ON sales_orders(warehouse_id);
+CREATE INDEX ix_sales_order_lines_unconfirmed ON sales_order_lines(so_id)
+    WHERE quantity_unconfirmed > 0;
 CREATE INDEX ix_sales_order_lines_so ON sales_order_lines(so_id);
 -- mig 062: partial index because POS-created
 -- and admin-created SOs leave source_system NULL.
@@ -1466,16 +1497,15 @@ CREATE TRIGGER tr_snapshot_scans_notify
 -- ============================================================
 -- Every inventory-changing handler writes one row here inside its own
 -- transaction. External connectors poll /api/v1/events with a cursor
--- over event_id. The visible_at deferred-constraint trigger sets
--- visible_at at COMMIT time so readers see events in commit order even
--- though BIGSERIAL may have assigned event_ids out of commit order.
--- Readers filter "visible_at <= NOW() - INTERVAL '2 seconds'
--- AND event_id > cursor"; the 2-second buffer tolerates the gap
--- between a trigger firing and the COMMIT becoming visible to a
--- separate session.
+-- over event_id. The id drawn at INSERT is provisional. The deferred
+-- trigger publishes at COMMIT: under an advisory lock held until the
+-- commit is visible it sets visible_at and replaces the id if a later
+-- one was allocated meanwhile. A reader that can see an id can see
+-- every lower id that will ever be published, so "event_id > cursor"
+-- cannot skip a late commit. The sequence must keep CACHE 1.
 --
--- The identical DDL lives in db/migrations/020_integration_events.sql
--- for deployments that were created before v1.5.0.
+-- The table DDL lives in db/migrations/020_integration_events.sql for
+-- deployments that were created before v1.5.0; 086 has this function.
 -- ============================================================
 
 CREATE TABLE integration_events (
@@ -1504,9 +1534,17 @@ CREATE INDEX ix_integration_events_visible_at
 
 CREATE OR REPLACE FUNCTION set_integration_event_visible_at()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    final_id BIGINT := NEW.event_id;
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('integration_events.commit_order', 0));
+    IF final_id <> (SELECT last_value FROM integration_events_event_id_seq) THEN
+        final_id := nextval('integration_events_event_id_seq');
+    END IF;
     UPDATE integration_events
-       SET visible_at = clock_timestamp()
+       SET event_id = final_id,
+           visible_at = GREATEST(clock_timestamp(),
+                                 (SELECT MAX(visible_at) FROM integration_events))
      WHERE event_id = NEW.event_id;
     RETURN NULL;
 END;
@@ -2203,3 +2241,14 @@ CREATE TABLE IF NOT EXISTS channel_recompute_state (
 INSERT INTO channel_recompute_state (only_row, last_cursor)
 VALUES (TRUE, 0)
 ON CONFLICT (only_row) DO NOTHING;
+ALTER TABLE cycle_counts ADD COLUMN IF NOT EXISTS snapshot_checked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS reopen_log_id BIGINT;
+ALTER TABLE inventory ADD COLUMN IF NOT EXISTS quantity_reopened INT NOT NULL DEFAULT 0
+    CHECK (quantity_reopened >= 0 AND (quantity_reopened = 0 OR
+           quantity_reopened + quantity_count_hold <= quantity_allocated));
+CREATE TABLE IF NOT EXISTS reopen_reservations (
+    so_line_id INT REFERENCES sales_order_lines(so_line_id),
+    inventory_id INT REFERENCES inventory(inventory_id),
+    quantity INT NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (so_line_id, inventory_id)
+);

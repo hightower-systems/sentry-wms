@@ -2,11 +2,13 @@
 
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import UUID4, BaseModel, Field
 
 
 class ReceiveItemEntry(BaseModel):
     item_id: int = Field(..., gt=0)
+    # Required when the PO carries this item on more than one line.
+    po_line_id: Optional[int] = Field(None, gt=0)
     quantity: int = Field(..., gt=0, le=100000)
     bin_id: int = Field(..., gt=0)
     lot_number: Optional[str] = Field(None, max_length=100)
@@ -17,6 +19,9 @@ class ReceiveItemEntry(BaseModel):
 class ReceiveItemsRequest(BaseModel):
     po_id: int = Field(..., gt=0)
     items: List[ReceiveItemEntry] = Field(..., min_length=1)
+    # Names one intended delivery. A client that can retry must send one;
+    # without it a repeat books a second receipt.
+    idempotency_key: Optional[UUID4] = None
 
 
 class CancelReceivingRequest(BaseModel):

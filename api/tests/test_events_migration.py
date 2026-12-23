@@ -225,7 +225,7 @@ class TestVisibleAtTrigger:
 
     def test_visible_at_respects_commit_order_across_sessions(self):
         """Two sessions emit on the same aggregate; the later-committing one
-        gets the later visible_at even if its event_id came first.
+        gets the later visible_at and event_id even if it inserted first.
 
         This is the whole point of the deferred trigger. BIGSERIAL allocates
         event_ids at INSERT time; commit order is what a reader cares about.
@@ -258,7 +258,7 @@ class TestVisibleAtTrigger:
                 ccur = check.cursor()
                 ccur.execute(
                     """
-                    SELECT event_id, visible_at
+                    SELECT event_type, visible_at
                       FROM integration_events
                      WHERE aggregate_id = %s
                      ORDER BY event_id
@@ -267,8 +267,8 @@ class TestVisibleAtTrigger:
                 )
                 rows = ccur.fetchall()
                 assert len(rows) == 2
-                (a_id, a_vis), (b_id, b_vis) = rows
-                assert a_id == event_a_id and b_id == event_b_id
+                (b_type, b_vis), (a_type, a_vis) = rows
+                assert (b_type, a_type) == ("order.second_insert", "order.first_insert")
                 assert a_vis is not None and b_vis is not None
                 # A committed after B, so A's visible_at is newer than B's.
                 assert a_vis > b_vis, (

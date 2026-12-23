@@ -16,3 +16,15 @@ Dockerfile
 README.md
 coverage
 .DS_Store
+
+# The admin image has an independent context and copies it into the builder.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.dump
+**/*.sql.gz
+**/.aws
+**/.ssh

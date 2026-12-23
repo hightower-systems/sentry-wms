@@ -35,6 +35,14 @@ describe('aggregateReceiveBatch', () => {
     ]);
   });
 
+  it('keeps the same item on different PO lines as separate lines', () => {
+    const scan = (po_line_id) => ({ key: po_line_id, payload: { item_id: 7, po_line_id, bin_id: 3 } });
+    expect(aggregateReceiveBatch([scan(1), scan(2), scan(1)])).toEqual([
+      { item_id: 7, po_line_id: 1, bin_id: 3, quantity: 2 },
+      { item_id: 7, po_line_id: 2, bin_id: 3, quantity: 1 },
+    ]);
+  });
+
   it('groups distinct items and preserves first-seen order', () => {
     const items = aggregateReceiveBatch([entry(2, 1), entry(9, 1), entry(2, 1)]);
     expect(items).toEqual([

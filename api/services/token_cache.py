@@ -1,9 +1,8 @@
 """Per-entry TTL cache over wms_tokens for X-WMS-Token auth.
 
-Used by ``@require_wms_token`` in middleware/auth_middleware.py to
-avoid a DB round-trip on every polling or snapshot request. The cache
-is per-worker (gunicorn workers do not share memory) so the hot auth
-path pays zero extra hops on reads.
+Machine authentication always requests a fresh row. Notifications can be
+delayed or missed across workers, so a cached grant cannot authorize a
+request. The TTL below applies to ordinary cached lookups only.
 
 Revocation model:
 
@@ -65,6 +64,7 @@ PG_NOTIFY_REVOCATION_CHANNEL = "wms_token_revocations"
 # {token_hash: (row_dict_or_none, fetched_at_epoch_seconds)}
 _cache: Dict[str, Tuple[Optional[dict], float]] = {}
 _lock = threading.Lock()
+_invalidation_epoch = 0
 
 # v1.5.1 V-205 (#146): the Redis publisher is a thin handle used by
 # invalidate(); the subscriber thread is daemonised so it does not
@@ -138,27 +138,38 @@ def _fetch_by_hash(token_hash: str) -> Optional[dict]:
     }
 
 
-def get_by_hash(token_hash: str) -> Optional[dict]:
-    """Return the cached token row for ``token_hash``; refresh from DB on miss or stale."""
-    now = time.monotonic()
-    with _lock:
-        entry = _cache.get(token_hash)
-        if entry is not None:
-            row, fetched_at = entry
-            if now - fetched_at < TTL_SECONDS:
+def get_by_hash(token_hash: str, *, fresh: bool = False) -> Optional[dict]:
+    """Bypass cached metadata for access decisions, retaining the race guard."""
+    # A notification can arrive while a miss is reading the database.
+    # Never publish or use a result from before that notification. The
+    # token ID is unknown on a miss, so track invalidations worker-wide.
+    for _ in range(2):
+        with _lock:
+            epoch = _invalidation_epoch
+            entry = None if fresh else _cache.get(token_hash)
+            if entry is not None:
+                row, fetched_at = entry
+                if time.monotonic() - fetched_at < TTL_SECONDS:
+                    return row
+        row = _fetch_by_hash(token_hash)
+        with _lock:
+            if epoch == _invalidation_epoch:
+                if row is not None:
+                    _cache[token_hash] = (row, time.monotonic())
+                else:
+                    _cache.pop(token_hash, None)
                 return row
-    # Miss or stale. Fetch without the lock held so the DB round-trip
-    # does not block other threads.
-    row = _fetch_by_hash(token_hash)
-    with _lock:
-        _cache[token_hash] = (row, time.monotonic())
-    return row
+    # Bound database retries during sustained invalidations. Do not
+    # cache this denial: the next request should read fresh state.
+    return None
 
 
 def clear() -> None:
     """Drop the entire local cache. Test-only; production relies on
     ``invalidate`` (targeted + pubsub) and the TTL backstop."""
+    global _invalidation_epoch
     with _lock:
+        _invalidation_epoch += 1
         _cache.clear()
 
 
@@ -171,7 +182,9 @@ def _invalidate_token_id_local(token_id: int) -> None:
     but n is bounded by the number of distinct tokens a worker has
     ever authenticated (~ dozens in a realistic deployment).
     """
+    global _invalidation_epoch
     with _lock:
+        _invalidation_epoch += 1
         to_drop = [
             h for h, (row, _) in _cache.items()
             if row and row.get("token_id") == token_id

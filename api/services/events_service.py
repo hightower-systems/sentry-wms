@@ -2,15 +2,14 @@
 
 Shaped after ``write_audit_log`` so every emit site reads identically.
 The helper runs inside the caller's open transaction (no commit, no
-rollback); ``integration_events.visible_at`` gets set by the deferred
-trigger at COMMIT time so readers see events in commit order even when
-BIGSERIAL assigned ``event_id`` values out of commit order (see
-migration 020 for the full trigger contract).
+rollback). The deferred trigger publishes the row at COMMIT: it sets
+``integration_events.visible_at`` and may replace ``event_id`` so that ids
+follow commit order (see migration 086 for the full trigger contract).
 
 Idempotency: the table's ``(aggregate_type, aggregate_id, event_type,
 source_txn_id)`` UNIQUE constraint collapses retries of the same
 logical request into a single row. ``INSERT ... ON CONFLICT DO
-NOTHING RETURNING event_id`` returns the new ``event_id`` on first
+NOTHING RETURNING event_id`` returns a provisional ``event_id`` on first
 emit and ``None`` when the row was a duplicate; callers treat
 ``None`` as "already emitted, no-op."
 
@@ -70,9 +69,10 @@ def emit_event(
 ) -> Optional[int]:
     """Append one row to ``integration_events`` inside the caller's transaction.
 
-    Returns the new ``event_id`` on first emit, or ``None`` if a row with
-    the same ``(aggregate_type, aggregate_id, event_type, source_txn_id)``
-    already exists (idempotent replay).
+    Returns the provisional ``event_id`` on first emit, or ``None`` if a row
+    with the same ``(aggregate_type, aggregate_id, event_type, source_txn_id)``
+    already exists (idempotent replay). COMMIT may replace the id, so never
+    store or send the returned value.
 
     Validation failure raises ``jsonschema.ValidationError`` when the
     ``SENTRY_VALIDATE_EVENT_SCHEMAS`` env var is set. An unknown

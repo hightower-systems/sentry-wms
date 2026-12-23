@@ -474,13 +474,17 @@ def _select_next_fresh_event(
         SELECT event_id, event_type, event_version, event_timestamp,
                aggregate_type, aggregate_id, aggregate_external_id,
                warehouse_id, source_txn_id, payload
-          FROM integration_events
-         WHERE event_id > %s
-           AND visible_at IS NOT NULL
-           AND visible_at <= NOW() - INTERVAL '{_VISIBLE_AT_BUFFER_S} seconds'
-           {filter_clause}
-         ORDER BY event_id ASC
-         LIMIT 1
+          FROM (
+              -- Check the first matching event before applying the delay.
+              -- A later timestamp on that row must hold the cursor here.
+              SELECT * FROM integration_events
+               WHERE event_id > %s
+                 AND visible_at IS NOT NULL
+                 {filter_clause}
+               ORDER BY event_id ASC
+               LIMIT 1
+          ) head
+         WHERE visible_at <= NOW() - INTERVAL '{_VISIBLE_AT_BUFFER_S} seconds'
         """,
         [subscription["last_delivered_event_id"]] + filter_params,
     )

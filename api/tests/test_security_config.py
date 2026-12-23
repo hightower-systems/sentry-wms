@@ -97,9 +97,10 @@ class TestV042_DependencyAuditInCI:
         assert "npm audit" in workflow
 
     def test_pip_audit_is_strict(self):
-        # --strict makes pip-audit exit non-zero on advisories.
+        # Require successful dependency collection and an unfiltered scan.
         workflow = _read(".github/workflows/audit.yml")
         assert "--strict" in workflow
+        assert "--ignore-vuln" not in workflow
 
     def test_npm_audit_fails_on_high(self):
         """Every npm job must route through the gate that blocks high/critical.
@@ -167,6 +168,26 @@ class TestNpmAuditGate:
                 "range": "*",
             })
         return {"vulnerabilities": vulns}
+
+    @pytest.mark.parametrize("case", ["clean", "error", "partial", "tool_failure", "missing_details"])
+    def test_audit_requires_complete_report(self, case, monkeypatch):
+        import json
+        from types import SimpleNamespace
+
+        gate = self._gate()
+        counts = {"high": 0, "critical": 0, "total": 0}
+        report = {"auditReportVersion": 2, "metadata": {"vulnerabilities": counts},
+                  "vulnerabilities": {}}
+        if case == "error":
+            report = {"error": {"code": "EAI_AGAIN"}}
+        elif case == "partial":
+            del report["metadata"]
+        elif case == "missing_details":
+            counts.update(high=1, total=1)
+            report["vulnerabilities"]["dep"] = {"via": ["missing"]}
+        proc = SimpleNamespace(stdout=json.dumps(report), returncode=2 if case == "tool_failure" else 0)
+        monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs: proc)
+        assert gate.main() == (0 if case == "clean" else 1)
 
     def test_blocks_unaccepted_high_and_critical(self):
         gate = self._gate()
@@ -472,3 +493,9 @@ class TestV005_NoKeyMaterialInLogs:
         assert "auto-generated" not in vault
         assert "os.environ[\"SENTRY_ENCRYPTION_KEY\"] =" not in vault
         assert "SENTRY_ENCRYPTION_KEY=%s" not in vault
+
+
+def test_api_build_context_excludes_local_credentials_and_backups():
+    patterns = set(_read(".dockerignore").splitlines())
+    assert {"**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12",
+            "**/*.pfx", "**/*.dump", "**/*.sql.gz", "**/.aws", "**/.ssh"} <= patterns

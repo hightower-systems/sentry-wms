@@ -1,11 +1,10 @@
 """Per-aggregate FIFO concurrency for the v1.5.0 outbox (#120).
 
 BIGSERIAL gives integration_events.event_id at INSERT time. Two
-transactions may commit in the opposite order from their INSERT order
-so a reader ordering on event_id alone would see events out of commit
-order. The DEFERRABLE INITIALLY DEFERRED trigger sets visible_at at
-COMMIT so readers ordering on (visible_at, event_id) see events in
-commit order instead.
+transactions may commit in the opposite order from their INSERT order.
+The DEFERRABLE INITIALLY DEFERRED trigger sets visible_at at COMMIT and
+replaces the id of a late committer (migration 086), so event_id and
+visible_at both follow commit order.
 
 ``test_events_migration`` already proves this at the migration level
 with a synthetic aggregate. This module proves the same property
@@ -69,8 +68,7 @@ def _cleanup(aggregate_id):
 
 class TestSameAggregateFIFO:
     """Two sessions emit on the SAME aggregate. Earlier-inserted row
-    commits later; visible_at must still reflect commit order so the
-    poller's visible_at-ordered read stays monotonic per aggregate.
+    commits later; event_id and visible_at must both reflect commit order.
     """
 
     def test_same_aggregate_commit_order_wins(self):
@@ -101,18 +99,17 @@ class TestSameAggregateFIFO:
             try:
                 ccur = check.cursor()
                 ccur.execute(
-                    "SELECT event_id, visible_at FROM integration_events "
-                    "WHERE aggregate_id = %s ORDER BY visible_at, event_id",
+                    "SELECT event_type, visible_at FROM integration_events "
+                    "WHERE aggregate_id = %s ORDER BY event_id",
                     (aggregate_id,),
                 )
                 rows = ccur.fetchall()
                 assert len(rows) == 2
-                (first_id, first_vis), (second_id, second_vis) = rows
+                (first, first_vis), (second, second_vis) = rows
 
-                # Ordered by visible_at: B (committed first) comes first,
-                # even though its event_id is higher.
-                assert first_id == b_event_id
-                assert second_id == a_event_id
+                # B committed first, even though A inserted first.
+                assert first == "fifo.b_second"
+                assert second == "fifo.a_first"
                 assert first_vis < second_vis
             finally:
                 check.close()

@@ -1,0 +1,16 @@
+name: Fresh Compose install
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [demo, empty, production]
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/test_boot.py
+      - run: python3 .github/scripts/boot_smoke.py ${{ matrix.mode }}

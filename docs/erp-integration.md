@@ -91,7 +91,11 @@ column directly:
        SET mapping_overrides = '{"currency":"USD","warehouse_id":2}'::jsonb
      WHERE token_id = <id>;
 
-The token cache invalidates within 60 seconds across all workers.
+Updated API workers read the token from the database on each authentication
+check. After a change commits, the next check sees the new grants even if
+notifications are delayed. Requests already authorized may finish. During
+a rolling upgrade, older workers may still use cached grants for 60 seconds.
+Verify that every worker is updated before relying on immediate revocation.
 
 ### How it interacts with the mapping doc
 

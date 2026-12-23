@@ -70,6 +70,7 @@ from schemas.pos import (
     RefundBody,
     ValidateCartBody,
 )
+from services import reopen
 from services.audit_service import write_audit_log
 from services.events_service import emit_event, get_user_external_id
 from services.pos_service import get_max_body_kb, lock_timeouts_ms
@@ -1093,25 +1094,30 @@ def checkout():
         try:
             for r in sorted_resolved:
                 ln = body.lines[r.idx]
-                inv = g.db.execute(
+                rows = g.db.execute(
                     text(
                         """
-                        SELECT inventory_id, quantity_on_hand, quantity_allocated
+                        SELECT inventory_id, quantity_on_hand, quantity_allocated, lot_number
                           FROM inventory
                          WHERE item_id = :item_id
                            AND warehouse_id = :wh_id
                            AND bin_id = :bin_id
                          ORDER BY inventory_id
-                         LIMIT 1
+                         LIMIT :row_limit
                          FOR UPDATE
                         """
                     ),
                     {
+                        "row_limit": 2 if body.is_phone_order else 1,
                         "item_id": r.item_id,
                         "wh_id":   r.warehouse_id,
                         "bin_id":  r.bin_id,
                     },
-                ).fetchone()
+                ).fetchall()
+                inv = rows[0] if rows else None
+                # Phone orders need a bin the pick planner can identify unambiguously.
+                if body.is_phone_order and inv and (len(rows) != 1 or inv.lot_number is not None):
+                    inv = None
                 available = 0 if inv is None else (
                     int(inv.quantity_on_hand) - int(inv.quantity_allocated)
                 )
@@ -1134,7 +1140,7 @@ def checkout():
                     # quantity_allocated=qty (the unit is reserved for this
                     # order). picked/packed/shipped stay 0 -- the picker
                     # advances them when fulfilling.
-                    g.db.execute(
+                    line_id = g.db.execute(
                         text(
                             """
                             INSERT INTO sales_order_lines (
@@ -1145,7 +1151,7 @@ def checkout():
                                 :so_id, :item_id, :qty, :qty,
                                 0, 0, 0,
                                 :line_number, 'OPEN'
-                            )
+                            ) RETURNING so_line_id
                             """
                         ),
                         {
@@ -1154,22 +1160,8 @@ def checkout():
                             "qty":         ln.quantity,
                             "line_number": r.idx + 1,
                         },
-                    )
-                    # Reserve instead of decrement: bump quantity_allocated
-                    # so the available calculation (on_hand - allocated)
-                    # drops, but the physical stock stays in its bin
-                    # until the picker removes it.
-                    g.db.execute(
-                        text(
-                            """
-                            UPDATE inventory
-                               SET quantity_allocated = quantity_allocated + :qty,
-                                   updated_at         = NOW()
-                             WHERE inventory_id = :inventory_id
-                            """
-                        ),
-                        {"qty": ln.quantity, "inventory_id": inv.inventory_id},
-                    )
+                    ).scalar_one()
+                    reopen.reserve_line(g.db, line_id, inv.inventory_id, ln.quantity)
                 else:
                     # Counter-sale path: SO line skips the OPEN -> PICKED ->
                     # PACKED -> SHIPPED lifecycle. All per-line quantity
@@ -1340,7 +1332,15 @@ def checkout():
         },
     )
 
-    g.db.commit()
+    # Backorder events take the publication lock in a deferred trigger.
+    # Only a confirmed database timeout is safe to classify as retryable.
+    try:
+        g.db.commit()
+    except OperationalError as exc:
+        if isinstance(exc.orig, (LockNotAvailable, QueryCanceled)):
+            g.db.rollback()
+            return _lock_contention()
+        raise
 
     return _draft_response(response_body_dict, 200)
 

@@ -22,7 +22,7 @@ depth even though the UI disables the action.
 from flask import g, jsonify, request
 from sqlalchemy import text
 
-from constants import BATCH_OPEN, BATCH_IN_PROGRESS, TASK_PICKED, TASK_SHORT
+from constants import BATCH_OPEN, BATCH_IN_PROGRESS, BATCH_COMPLETED, TASK_PICKED, TASK_SHORT
 from middleware.auth_middleware import (
     check_warehouse_access,
     require_admin_or_page_permission,
@@ -154,14 +154,14 @@ def delete_pick_batch(batch_id):
     Reuses full_revert_batch (the same primitive behind mobile
     cancel-batch): PENDING tasks free their inventory + line allocation;
     PICKED tasks restore units to their source bin and reset line
-    counters; the batch is marked CANCELLED. Idempotent on terminal
-    batches. Anything the picker physically pulled is restored in the WMS;
+    counters; the batch is marked CANCELLED. Repeated cancellation is a no-op.
+    Completed batches cannot be cancelled. Anything the picker physically pulled is restored in the WMS;
     the operator is responsible for the matching physical return.
     """
     batch = g.db.execute(
         text(
             "SELECT batch_id, status, warehouse_id FROM pick_batches "
-            " WHERE batch_id = :bid"
+            " WHERE batch_id = :bid FOR UPDATE"
         ),
         {"bid": batch_id},
     ).fetchone()
@@ -171,6 +171,8 @@ def delete_pick_batch(batch_id):
     ok, denied = check_warehouse_access(batch.warehouse_id)
     if not ok:
         return denied
+    if batch.status == BATCH_COMPLETED:
+        return jsonify({"error": "A completed batch cannot be cancelled", "released_tasks": 0}), 409
 
     # SO-only. A TO batch must not go through the SO unwind: TO picks book
     # no inventory at pick time and reversing a fully-picked TO line needs
@@ -206,14 +208,16 @@ def delete_pick_batch(batch_id):
         {"bid": batch_id},
     ).fetchall()
 
-    result = full_revert_batch(
-        g.db, batch_id=batch_id, username=g.current_user["username"],
-    )
+    try:
+        result = full_revert_batch(g.db, batch_id=batch_id, username=g.current_user["username"])
+    except ValueError as exc:
+        g.db.rollback()
+        return jsonify({"error": str(exc)}), 409
     g.db.commit()
 
     return jsonify({
         "message": "Batch released",
         "batch_id": batch_id,
         "released_tasks": result["released_tasks"],
-        "released_orders": [r.so_number for r in freed],
+        "released_orders": [] if result.get("noop") else [r.so_number for r in freed],
     })

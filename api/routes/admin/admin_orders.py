@@ -3,10 +3,14 @@
 import math
 import uuid
 from datetime import date, datetime, time, timezone
+from functools import wraps
 from zoneinfo import ZoneInfo
 
 from flask import g, jsonify, request
 from sqlalchemy import text
+
+from services import reopen
+from services.pick_stock import in_active_pick_batch, pending_sales_claims
 
 from constants import (
     PO_OPEN, PO_PARTIAL, PO_RECEIVED, PO_CLOSED, PO_ARCHIVED,
@@ -37,10 +41,12 @@ from constants import (
     ROLE_ADMIN,
 )
 from middleware.auth_middleware import (
+    check_warehouse_access,
     has_override,
     require_admin_or_page_permission,
     require_auth,
     require_role,
+    warehouse_scope_clause,
 )
 from middleware.db import with_db
 from routes.admin import admin_bp
@@ -68,6 +74,7 @@ from schemas.sales_orders import (
     ReceiveRmaRequest,
 )
 from services.audit_service import write_audit_log
+from services.pick_stock import consume_reservation
 from services.events_service import (
     emit_event,
     get_user_external_id,
@@ -75,10 +82,12 @@ from services.events_service import (
 )
 from services.sales_order_service import (
     AdminPickError,
+    CancelForbidden,
     CancelNotAllowed,
     ReturnVoidNotAllowed,
     RevertNotAllowed,
     cancel_sales_order as _cancel_so,
+    confirm_cancelled_picks,
     maybe_promote_so_to_picked,
     record_admin_pick,
     revert_sales_order_status as _revert_so_status,
@@ -105,6 +114,22 @@ from utils.validation import validate_body
 
 # ── Purchase Orders ───────────────────────────────────────────────────────────
 
+def _scoped_purchase_order(*, po_id=None, receipt_id=None):
+    """Acquire the scoped PO before locking a receipt, matching mobile cancel."""
+    scope, params = warehouse_scope_clause("p.warehouse_id")
+    if receipt_id is None:
+        predicate = "p.po_id = :pid"
+        params["pid"] = po_id
+    else:
+        predicate = "p.po_id = (SELECT po_id FROM item_receipts WHERE receipt_id = :rid)"
+        params["rid"] = receipt_id
+    lock = "FOR SHARE" if request.method in ("GET", "HEAD") else "FOR UPDATE"
+    return g.db.execute(text(f"""
+        SELECT p.* FROM purchase_orders p
+         WHERE {predicate} {scope} {lock}
+    """), params).first()
+
+
 @admin_bp.route("/purchase-orders", methods=["GET"])
 @require_auth
 @require_admin_or_page_permission("purchase-orders")
@@ -113,7 +138,8 @@ def list_purchase_orders():
     page = request.args.get("page", 1, type=int)
     per_page = min(request.args.get("per_page", 50, type=int), 1000)
 
-    where_clauses, params = [], {}
+    scope, params = warehouse_scope_clause()
+    where_clauses = ["TRUE"]
     status = request.args.get("status")
     warehouse_id = request.args.get("warehouse_id", type=int)
     search = (request.args.get("q") or "").strip()
@@ -134,7 +160,7 @@ def list_purchase_orders():
         where_clauses.append("(po_number ILIKE :q OR vendor_name ILIKE :q)")
         params["q"] = f"%{search}%"
 
-    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    where_sql = "WHERE " + " AND ".join(where_clauses) + f" {scope}"
     total = g.db.execute(text(f"SELECT COUNT(*) FROM purchase_orders {where_sql}"), params).scalar()
     pages = max(1, math.ceil(total / per_page))
 
@@ -169,10 +195,7 @@ def list_purchase_orders():
 @require_admin_or_page_permission("purchase-orders")
 @with_db
 def get_purchase_order(po_id):
-    po = g.db.execute(
-        text("SELECT po_id, po_number, po_barcode, vendor_name, vendor_id, status, expected_date, warehouse_id, notes, created_at, received_at, created_by FROM purchase_orders WHERE po_id = :pid"),
-        {"pid": po_id},
-    ).fetchone()
+    po = _scoped_purchase_order(po_id=po_id)
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
 
@@ -210,6 +233,9 @@ def get_purchase_order(po_id):
 @validate_body(CreatePurchaseOrderRequest)
 @with_db
 def create_purchase_order(validated):
+    allowed, denial = check_warehouse_access(validated.warehouse_id)
+    if not allowed:
+        return denial
     data = validated.model_dump()
 
     dup = g.db.execute(text("SELECT 1 FROM purchase_orders WHERE po_number = :pn"), {"pn": data["po_number"]}).fetchone()
@@ -305,14 +331,7 @@ def _emit_po_edit(db, *, po_id, po_external_id, po_number, warehouse_id,
 def update_purchase_order(po_id, validated):
     data = validated.model_dump(exclude_unset=True)
 
-    po = g.db.execute(
-        text(
-            "SELECT po_id, po_number, po_barcode, vendor_name, expected_date, "
-            "notes, external_id, status, warehouse_id "
-            "FROM purchase_orders WHERE po_id = :pid"
-        ),
-        {"pid": po_id},
-    ).fetchone()
+    po = _scoped_purchase_order(po_id=po_id)
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
 
@@ -418,10 +437,7 @@ def update_purchase_order(po_id, validated):
 def add_purchase_order_line(po_id, validated):
     data = validated.model_dump()
 
-    po = g.db.execute(
-        text("SELECT po_id, po_number, external_id, status, warehouse_id FROM purchase_orders WHERE po_id = :pid"),
-        {"pid": po_id},
-    ).fetchone()
+    po = _scoped_purchase_order(po_id=po_id)
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
     if po.status in PO_EDIT_BLOCKED_STATUSES:
@@ -521,10 +537,7 @@ def add_purchase_order_line(po_id, validated):
 def update_purchase_order_line(po_id, po_line_id, validated):
     data = validated.model_dump()
 
-    po = g.db.execute(
-        text("SELECT po_id, po_number, external_id, status, warehouse_id FROM purchase_orders WHERE po_id = :pid"),
-        {"pid": po_id},
-    ).fetchone()
+    po = _scoped_purchase_order(po_id=po_id)
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
     if po.status in PO_EDIT_BLOCKED_STATUSES:
@@ -617,10 +630,7 @@ def update_purchase_order_line(po_id, po_line_id, validated):
 @require_admin_or_page_permission("purchase-orders")
 @with_db
 def delete_purchase_order_line(po_id, po_line_id):
-    po = g.db.execute(
-        text("SELECT po_id, po_number, external_id, status, warehouse_id FROM purchase_orders WHERE po_id = :pid"),
-        {"pid": po_id},
-    ).fetchone()
+    po = _scoped_purchase_order(po_id=po_id)
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
     if po.status in PO_EDIT_BLOCKED_STATUSES:
@@ -697,10 +707,7 @@ def delete_purchase_order_line(po_id, po_line_id):
 @require_admin_or_page_permission("purchase-orders")
 @with_db
 def close_purchase_order(po_id):
-    po = g.db.execute(
-        text("SELECT po_id, status FROM purchase_orders WHERE po_id = :pid"),
-        {"pid": po_id},
-    ).fetchone()
+    po = _scoped_purchase_order(po_id=po_id)
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
     if po.status == PO_CLOSED:
@@ -719,10 +726,7 @@ def close_purchase_order(po_id):
 @require_admin_or_page_permission("purchase-orders")
 @with_db
 def reopen_purchase_order(po_id):
-    po = g.db.execute(
-        text("SELECT po_id, status FROM purchase_orders WHERE po_id = :pid"),
-        {"pid": po_id},
-    ).fetchone()
+    po = _scoped_purchase_order(po_id=po_id)
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
     if po.status != PO_CLOSED:
@@ -741,6 +745,17 @@ def reopen_purchase_order(po_id):
 # ── PO Receipts: admin unreceive (double-scan fix) ────────────────────────
 
 
+# History and reversal must agree on which rows belong to the scoped PO.
+_PO_RECEIPT_ROWS = """
+    FROM item_receipts r
+    JOIN items i ON i.item_id = r.item_id
+    JOIN bins b ON b.bin_id = r.bin_id AND b.warehouse_id = r.warehouse_id
+    JOIN purchase_order_lines pol ON pol.po_line_id = r.po_line_id
+        AND pol.po_id = r.po_id AND pol.item_id = r.item_id
+    WHERE r.po_id = :pid AND r.warehouse_id = :wid
+"""
+
+
 @admin_bp.route("/purchase-orders/<int:po_id>/receipts", methods=["GET"])
 @require_auth
 @require_admin_or_page_permission("receiving")
@@ -752,25 +767,23 @@ def list_po_receipts(po_id):
     (sku + bin code + receiver + when). Excludes RMA goods-in rows
     (po_id IS NULL) by virtue of the WHERE filter.
     """
+    parent = _scoped_purchase_order(po_id=po_id)
+    if parent is None:
+        return jsonify({"error": "Purchase order not found"}), 404
     rows = g.db.execute(
         text(
-            """
+            f"""
             SELECT r.receipt_id, r.po_line_id, r.item_id, r.quantity_received,
                    r.bin_id, r.warehouse_id, r.received_by, r.received_at,
                    r.lot_number, r.serial_number, r.notes, r.external_id,
                    i.sku, i.item_name,
                    b.bin_code,
                    pol.line_number
-              FROM item_receipts r
-              JOIN items i  ON i.item_id  = r.item_id
-              JOIN bins  b  ON b.bin_id   = r.bin_id
-              LEFT JOIN purchase_order_lines pol
-                ON pol.po_line_id = r.po_line_id
-             WHERE r.po_id = :pid
+              {_PO_RECEIPT_ROWS}
              ORDER BY r.received_at DESC, r.receipt_id DESC
             """
         ),
-        {"pid": po_id},
+        {"pid": po_id, "wid": parent.warehouse_id},
     ).fetchall()
     return jsonify({
         "po_id": po_id,
@@ -814,8 +827,8 @@ def unreceive_receipt(receipt_id):
     receipt.cancelled/1 so a downstream ERP/warehouse subscriber
     decrements its inbound count.
 
-    Auth: receiving page permission (matches the GET) or ADMIN. The
-    decorator gates both shapes.
+    Requires the receiving page grant or ADMIN, plus a visible PO and
+    matching receipt, line, item and bin in the same warehouse.
 
     Idempotency: a same-second double click reuses g.source_txn_id;
     integration_events ON CONFLICT (aggregate_type, aggregate_id,
@@ -831,6 +844,16 @@ def unreceive_receipt(receipt_id):
     if reason and len(reason) > 500:
         return jsonify({"error": "reason must be 500 chars or fewer"}), 422
 
+    parent = _scoped_purchase_order(receipt_id=receipt_id)
+    if parent is None or not g.db.execute(
+        text(f"""
+            SELECT 1 {_PO_RECEIPT_ROWS} AND r.receipt_id = :rid
+            FOR UPDATE OF r, pol FOR SHARE OF b
+        """),
+        {"pid": parent.po_id, "wid": parent.warehouse_id, "rid": receipt_id},
+    ).first():
+        return jsonify({"error": "Receipt not found", "kind": "not_found"}), 404
+
     try:
         result = record_unreceive(
             g.db,
@@ -839,6 +862,7 @@ def unreceive_receipt(receipt_id):
             reason=reason,
         )
     except UnreceiveError as exc:
+        g.db.rollback()
         if exc.kind == "not_found":
             status_code = 404
         elif exc.kind == "insufficient_available":
@@ -890,6 +914,32 @@ def list_source_systems():
 
 # ── Sales Orders ──────────────────────────────────────────────────────────────
 
+def _require_order_warehouse(handler):
+    """Keep the authorized order in the same warehouse through the handler's transaction."""
+    @wraps(handler)
+    def scoped(so_id, **kwargs):
+        scope, params = warehouse_scope_clause()
+        if scope:
+            lock = "FOR SHARE" if request.method in ("GET", "HEAD") else "FOR UPDATE"
+            visible = g.db.execute(
+                text(f"SELECT so_id FROM sales_orders WHERE so_id = :sid {scope} {lock}"),
+                {"sid": so_id, **params},
+            ).first()
+            if visible is None:
+                return jsonify({"error": "Sales order not found"}), 404
+        return handler(so_id, **kwargs)
+    return scoped
+
+
+def _visible_orders():
+    """Apply one warehouse filter to orders, parent lookups and recursive relatives."""
+    scope, params = warehouse_scope_clause()
+    return (
+        f"visible_orders AS NOT MATERIALIZED (SELECT * FROM sales_orders WHERE TRUE {scope})",
+        params,
+    )
+
+
 @admin_bp.route("/sales-orders", methods=["GET"])
 @require_auth
 @require_admin_or_page_permission("sales-orders")
@@ -898,11 +948,15 @@ def list_sales_orders():
     page = request.args.get("page", 1, type=int)
     per_page = min(request.args.get("per_page", 50, type=int), 1000)
 
-    where_clauses, params = [], {}
+    visible, params = _visible_orders()
+    where_clauses = []
     # mig 076: voided returns (RMAs an operator soft-deleted) are hidden from
     # every SO listing -- they are "deleted". Only return SOs ever carry
     # voided_at, so this never affects normal sales orders (voided_at NULL).
     where_clauses.append("so.voided_at IS NULL")
+    if request.args.get("unconfirmed_picks") == "true":
+        where_clauses.append("EXISTS (SELECT 1 FROM sales_order_lines l "
+                             "WHERE l.so_id = so.so_id AND l.quantity_unconfirmed > 0)")
     status = request.args.get("status")
     warehouse_id = request.args.get("warehouse_id", type=int)
     # Opt-in order_type filter. The RMA admin page passes order_type=return to
@@ -985,7 +1039,7 @@ def list_sales_orders():
 
     where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
     total = g.db.execute(
-        text(f"SELECT COUNT(*) FROM sales_orders so {where_sql}"),
+        text(f"WITH {visible} SELECT COUNT(*) FROM visible_orders so {where_sql}"),
         params,
     ).scalar()
     pages = max(1, math.ceil(total / per_page))
@@ -1028,8 +1082,10 @@ def list_sales_orders():
         """
     rows = g.db.execute(
         text(f"""
+            WITH {visible}
             SELECT so.so_id, so.so_number, so.so_barcode, so.customer_name, so.customer_phone, so.customer_address,
-                   so.status, so.priority, so.warehouse_id, so.order_type, so.parent_so_id,
+                   so.status, so.priority, so.warehouse_id, so.order_type,
+                   (SELECT p.so_id FROM visible_orders p WHERE p.so_id = so.parent_so_id) AS parent_so_id,
                    so.ship_method, so.ship_address, so.order_date, so.ship_by_date, so.created_at, so.created_by,
                    so.carrier, so.tracking_number, so.shipped_at,
                    (so.shipped_at AT TIME ZONE :company_tz)::date AS shipped_date_local,
@@ -1042,7 +1098,7 @@ def list_sales_orders():
                    so.shipping_address_postal_code
                    {primary_bin_select}
                    {line_count_select}
-            FROM sales_orders so {where_sql}
+            FROM visible_orders so {where_sql}
             ORDER BY so.so_id DESC LIMIT :limit OFFSET :offset
         """),
         {**params, "company_tz": COMPANY_TIMEZONE},
@@ -1096,21 +1152,25 @@ def list_sales_orders():
 @require_admin_or_page_permission("sales-orders")
 @with_db
 def get_sales_order(so_id):
+    visible, params = _visible_orders()
     so = g.db.execute(
-        text("""
+        text(f"""
+            WITH {visible}
             SELECT so_id, so_number, so_barcode,
                    customer_name, customer_phone, customer_email, customer_address,
                    status, priority,
                    warehouse_id, ship_method, ship_address,
                    order_date, ship_by_date, created_at, picked_at, packed_at,
-                   shipped_at, created_by,
+                   shipped_at, created_by, order_source, refunded_at, reopen_log_id,
                    (shipped_at AT TIME ZONE :company_tz)::date AS shipped_date_local,
                    order_total, customer_shipping_paid, memo,
                    source_system,
                    order_origin,
                    carrier, tracking_number,
-                   order_type, parent_so_id,
-                   (SELECT p.so_number FROM sales_orders p
+                   order_type,
+                   (SELECT p.so_id FROM visible_orders p
+                     WHERE p.so_id = sales_orders.parent_so_id) AS parent_so_id,
+                   (SELECT p.so_number FROM visible_orders p
                      WHERE p.so_id = sales_orders.parent_so_id) AS parent_so_number,
                    backorder_opened_at, backorder_fulfillable_at,
                    cancellation_reason,
@@ -1122,9 +1182,9 @@ def get_sales_order(so_id):
                    shipping_address_city, shipping_address_state,
                    shipping_address_postal_code, shipping_address_country,
                    shipping_address_phone
-              FROM sales_orders WHERE so_id = :sid
+              FROM visible_orders sales_orders WHERE so_id = :sid
         """),
-        {"sid": so_id, "company_tz": COMPANY_TIMEZONE},
+        {**params, "sid": so_id, "company_tz": COMPANY_TIMEZONE},
     ).fetchone()
     if not so:
         return jsonify({"error": "Sales order not found"}), 404
@@ -1132,7 +1192,8 @@ def get_sales_order(so_id):
     lines = g.db.execute(
         text("""
             SELECT sol.so_line_id, sol.line_number, sol.item_id, i.sku, i.item_name, i.upc,
-                   sol.quantity_ordered, sol.quantity_allocated, sol.quantity_picked, sol.quantity_packed, sol.quantity_shipped, sol.quantity_received, sol.status
+                   sol.quantity_ordered, sol.quantity_allocated, sol.quantity_picked, sol.quantity_packed, sol.quantity_shipped, sol.quantity_received, sol.status,
+                   sol.quantity_unconfirmed, sol.quantity_cancel_returned
             FROM sales_order_lines sol JOIN items i ON i.item_id = sol.item_id
             WHERE sol.so_id = :sid ORDER BY sol.line_number
         """),
@@ -1145,21 +1206,27 @@ def get_sales_order(so_id):
     # not need a second round-trip when the operator demotes status.
     pick_tasks = g.db.execute(
         text("""
-            SELECT pt.pick_task_id, pt.so_line_id, pt.item_id, pt.bin_id,
-                   pt.quantity_picked, pt.picked_at, pt.picked_by,
-                   pt.status,
-                   i.sku, i.item_name, b.bin_code
+            SELECT pt.pick_task_id, MIN(CASE WHEN wb.id IS NULL THEN pt.so_line_id
+                        ELSE wb.so_line_id END) AS so_line_id, pt.item_id, pt.bin_id,
+                   SUM(COALESCE(wb.quantity_picked, pt.quantity_picked)) AS quantity_picked,
+                   pt.picked_at, pt.picked_by, pt.status, i.sku, i.item_name, b.bin_code
               FROM pick_tasks pt
+              LEFT JOIN wave_pick_breakdown wb ON wb.pick_task_id = pt.pick_task_id
               JOIN items i ON i.item_id = pt.item_id
               JOIN bins b ON b.bin_id = pt.bin_id
-             WHERE pt.so_id = :sid AND pt.status = 'PICKED'
+             WHERE pt.status = 'PICKED'
+               AND ((wb.id IS NULL AND pt.so_id = :sid) OR
+                    (wb.so_id = :sid AND wb.quantity_picked > 0 AND wb.so_line_id IS NOT NULL))
+             GROUP BY pt.pick_task_id, i.sku, i.item_name, b.bin_code
              ORDER BY pt.pick_task_id
         """),
         {"sid": so_id},
-    ).fetchall()
+    ).fetchall() if so.status != SO_CANCELLED else []
 
     return jsonify({
         "sales_order": {
+            "cancel_log_id": reopen.cancellation_id(g.db, so),
+            "reopen_log_id": so.reopen_log_id,
             "so_id": so.so_id, "so_number": so.so_number, "so_barcode": so.so_barcode,
             "customer_name": so.customer_name,
             # customer_phone + customer_address were previously missing
@@ -1230,6 +1297,8 @@ def get_sales_order(so_id):
              "quantity_ordered": l.quantity_ordered, "quantity_allocated": l.quantity_allocated,
              "quantity_picked": l.quantity_picked, "quantity_packed": l.quantity_packed,
              "quantity_shipped": l.quantity_shipped, "quantity_received": l.quantity_received,
+             "quantity_unconfirmed": l.quantity_unconfirmed,
+             "quantity_cancel_returned": l.quantity_cancel_returned,
              "status": l.status}
             for l in lines
         ],
@@ -1310,22 +1379,23 @@ def get_sales_order_related(so_id):
     hand-entered numbers). Never from the parent's refund_so_id either,
     which is stamped only on a FULL refund and so misses partial ones.
     """
+    visible, params = _visible_orders()
     exists = g.db.execute(
-        text("SELECT so_id FROM sales_orders WHERE so_id = :sid"),
-        {"sid": so_id},
+        text(f"WITH {visible} SELECT so_id FROM visible_orders WHERE so_id = :sid"),
+        {**params, "sid": so_id},
     ).fetchone()
     if not exists:
         return jsonify({"error": "Sales order not found"}), 404
 
     rows = g.db.execute(
-        text("""
-            WITH RECURSIVE ancestors AS (
+        text(f"""
+            WITH RECURSIVE {visible}, ancestors AS (
                 SELECT so_id, parent_so_id, 0 AS hops
-                  FROM sales_orders
+                  FROM visible_orders
                  WHERE so_id = :sid
                 UNION ALL
                 SELECT p.so_id, p.parent_so_id, a.hops + 1
-                  FROM sales_orders p
+                  FROM visible_orders p
                   JOIN ancestors a ON p.so_id = a.parent_so_id
                  WHERE a.hops < :max_depth
             ),
@@ -1340,19 +1410,20 @@ def get_sales_order_related(so_id):
                 SELECT so_id, 0 AS depth FROM root
                 UNION ALL
                 SELECT c.so_id, f.depth + 1
-                  FROM sales_orders c
+                  FROM visible_orders c
                   JOIN family f ON c.parent_so_id = f.so_id
                  WHERE f.depth < :max_depth
             )
             SELECT so.so_id, so.so_number, so.order_type, so.status,
-                   so.warehouse_id, so.customer_name, so.parent_so_id,
+                   so.warehouse_id, so.customer_name,
+                   (SELECT p.so_id FROM visible_orders p WHERE p.so_id = so.parent_so_id) AS parent_so_id,
                    so.created_at, so.voided_at, so.cancellation_reason,
                    f.depth
               FROM family f
-              JOIN sales_orders so ON so.so_id = f.so_id
+              JOIN visible_orders so ON so.so_id = f.so_id
              ORDER BY f.depth, so.created_at, so.so_id
         """),
-        {"sid": so_id, "max_depth": _RELATED_MAX_DEPTH},
+        {**params, "sid": so_id, "max_depth": _RELATED_MAX_DEPTH},
     ).fetchall()
 
     # Line items for every member in one round-trip rather than one query
@@ -1422,6 +1493,7 @@ def get_sales_order_related(so_id):
 @require_auth
 @require_admin_or_page_permission("picking-tickets")
 @with_db
+@_require_order_warehouse
 def get_picking_ticket(so_id):
     """Picking-ticket view of an SO: header + lines with the top-priority
     preferred bin for each item, scoped to the SO's warehouse. Used by
@@ -1513,6 +1585,15 @@ def mark_sales_orders_printed(validated):
     already-printed orders without coupling render success to a
     server-side GET side effect."""
     so_ids = validated.so_ids
+    scope, params = warehouse_scope_clause()
+    if scope:
+        visible = g.db.execute(
+            text(f"SELECT so_id FROM sales_orders WHERE so_id = ANY(:ids) {scope} "
+                 "ORDER BY so_id FOR UPDATE"),
+            {"ids": so_ids, **params},
+        ).scalars().all()
+        if set(visible) != set(so_ids):
+            return jsonify({"error": "Sales order not found"}), 404
     rows = g.db.execute(
         text(
             """
@@ -1540,6 +1621,9 @@ def mark_sales_orders_printed(validated):
 @validate_body(CreateSalesOrderRequest)
 @with_db
 def create_sales_order(validated):
+    allowed, denial = check_warehouse_access(validated.warehouse_id)
+    if not allowed:
+        return denial
     data = validated.model_dump()
 
     dup = g.db.execute(text("SELECT 1 FROM sales_orders WHERE so_number = :sn"), {"sn": data["so_number"]}).fetchone()
@@ -1606,6 +1690,7 @@ def create_sales_order(validated):
                   FROM inventory
                  WHERE item_id = :iid AND warehouse_id = :wid
                    AND quantity_on_hand > quantity_allocated
+                   AND lot_number IS NULL
                  ORDER BY available DESC, inventory_id
                  FOR UPDATE
                 """
@@ -1619,17 +1704,7 @@ def create_sales_order(validated):
             take = min(int(inv.available), remaining)
             if take <= 0:
                 continue
-            g.db.execute(
-                text(
-                    """
-                    UPDATE inventory
-                       SET quantity_allocated = quantity_allocated + :take,
-                           updated_at         = NOW()
-                     WHERE inventory_id = :iid
-                    """
-                ),
-                {"take": take, "iid": inv.inventory_id},
-            )
+            reopen.reserve_line(g.db, so_line_id, inv.inventory_id, take)
             allocated_for_line += take
             remaining -= take
         if allocated_for_line > 0:
@@ -1656,6 +1731,7 @@ def create_sales_order(validated):
 @require_admin_or_page_permission("sales-orders")
 @validate_body(UpdateSalesOrderRequest)
 @with_db
+@_require_order_warehouse
 def update_sales_order(so_id, validated):
     """Admin edit of SO non-line fields.
 
@@ -1735,6 +1811,18 @@ def update_sales_order(so_id, validated):
         # mig 063: free-text upstream-origin label.
         "order_origin",
     }
+    if "status" in data and data["status"] != so.status:
+        if in_active_pick_batch(g.db, so_id):
+            return jsonify({"error": "Release the active pick batch first"}), 409
+        if reopen.has_reservations(g.db, so_id):
+            return jsonify({"error": "Pick or cancel the reserved order first"}), 409
+        if so.status in (SO_CANCELLED, SO_REFUNDED) and data["status"] not in (SO_CANCELLED, SO_REFUNDED):
+            return jsonify({"error": "A closed order cannot be reopened by editing its status"}), 409
+        if so.status != SO_SHIPPED and data["status"] in (SO_CANCELLED, SO_REFUNDED) and g.db.execute(text(
+            "SELECT 1 FROM sales_order_lines WHERE so_id=:sid AND quantity_picked > 0"
+        ), {"sid": so_id}).first():
+            return jsonify({"error": "Use Cancel Order to hold picked units for review"}), 409
+
     # so-ship-events: a manual status -> SHIPPED flip is a real ship,
     # recorded like every dockd / fulfill ship (item_fulfillments row +
     # line flips + ACTION_SHIP audit + ship.confirmed event) through the
@@ -1912,35 +2000,7 @@ def update_sales_order(so_id, validated):
     # carrying the per-field diff. A ship transition additionally emitted
     # ship.confirmed above (inside record_ship).
     final_status = SO_SHIPPED if is_ship_transition else (data.get("status") or so.status)
-    so_source_external_id = (
-        resolve_source_external_id(g.db, "sales_order", so.external_id)
-        or str(so.external_id)
-    )
-    emit_event(
-        g.db,
-        event_type="salesorderedit.completed",
-        event_version=1,
-        aggregate_type="sales_order",
-        aggregate_id=so_id,
-        aggregate_external_id=so.external_id,
-        warehouse_id=so.warehouse_id,
-        source_txn_id=g.source_txn_id,
-        payload={
-            "sales_order_external_id": so_source_external_id,
-            "so_number": so.so_number,
-            "status": final_status,
-            "changes": [
-                {
-                    "field": field_changed,
-                    "old_value": str(old_value) if old_value is not None else None,
-                    "new_value": str(new_value) if new_value is not None else None,
-                }
-                for field_changed, old_value, new_value in edits
-            ],
-            "edited_by_user_external_id": get_user_external_id(g.db, username),
-            "edited_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        },
-    )
+    _emit_order_edit(so, username, final_status, edits)
 
     g.db.commit()
 
@@ -1967,6 +2027,7 @@ def update_sales_order(so_id, validated):
 @require_auth
 @validate_body(UpdateSalesOrderAddressRequest)
 @with_db
+@_require_order_warehouse
 def update_sales_order_address(so_id, validated):
     """v1.8.0 (#288): edit the 16 structured billing/shipping address
     fields on a sales_order. Status gate: ADMIN can edit at any
@@ -2043,6 +2104,7 @@ def update_sales_order_address(so_id, validated):
 @require_admin_or_page_permission("fraud")
 @validate_body(UpdateSalesOrderMemoRequest)
 @with_db
+@_require_order_warehouse
 def update_sales_order_memo(so_id, validated):
     """Edit the free-form CSR memo on an SO (Outbound > Fraud page).
     Empty string clears to NULL. One audit row per actual change
@@ -2082,6 +2144,7 @@ def update_sales_order_memo(so_id, validated):
 @require_admin_or_page_permission("sales-orders")
 @validate_body(UpdateLineAllocationRequest)
 @with_db
+@_require_order_warehouse
 def adjust_sales_order_line_allocation(so_id, so_line_id, validated):
     """Inline stepper edit of a line's standing inventory reservation.
 
@@ -2096,17 +2159,21 @@ def adjust_sales_order_line_allocation(so_id, so_line_id, validated):
     line = g.db.execute(
         text(
             "SELECT sol.so_line_id, sol.item_id, sol.quantity_ordered, "
-            "       sol.quantity_allocated, sol.quantity_picked, so.warehouse_id "
+            "       sol.quantity_allocated, sol.quantity_picked, so.warehouse_id, so.reopen_log_id "
             "  FROM sales_order_lines sol "
             "  JOIN sales_orders so ON so.so_id = sol.so_id "
             " WHERE sol.so_line_id = :lid AND sol.so_id = :sid "
-            " FOR UPDATE OF sol"
+            " FOR UPDATE OF so, sol"
         ),
         {"lid": so_line_id, "sid": so_id},
     ).fetchone()
     if not line:
         return jsonify({"error": "Sales order line not found"}), 404
 
+    if line.reopen_log_id and reopen.has_reservations(g.db, so_id):
+        return jsonify({"error": "Use the pick queue for orders with standing reservations"}), 409
+    if in_active_pick_batch(g.db, so_id):
+        return jsonify({"error": "Release the active pick batch first"}), 409
     current = line.quantity_allocated
     # Never below what's already picked (those units left the shelf), never
     # above what was ordered.
@@ -2129,7 +2196,7 @@ def adjust_sales_order_line_allocation(so_id, so_line_id, validated):
                 "SELECT inventory_id, (quantity_on_hand - quantity_allocated) AS available "
                 "  FROM inventory "
                 " WHERE item_id = :iid AND warehouse_id = :wh "
-                "   AND quantity_on_hand > quantity_allocated "
+                "   AND quantity_on_hand > quantity_allocated AND lot_number IS NULL "
                 " ORDER BY available DESC, inventory_id "
                 " FOR UPDATE"
             ),
@@ -2141,32 +2208,31 @@ def adjust_sales_order_line_allocation(so_id, so_line_id, validated):
             take = min(remaining, int(inv.available))
             if take <= 0:
                 continue
-            g.db.execute(
-                text(
-                    "UPDATE inventory SET quantity_allocated = quantity_allocated + :q, "
-                    "       updated_at = NOW() WHERE inventory_id = :iid"
-                ),
-                {"q": take, "iid": inv.inventory_id},
-            )
+            reopen.reserve_line(g.db, so_line_id, inv.inventory_id, take)
             remaining -= take
         target -= remaining  # back off to what could actually be reserved
     else:
         # Release the decrease back to inventory, walking allocated rows in the
         # warehouse-wide lock order.
         remaining = current - target
+        remaining -= reopen.release_line(g.db, so_line_id, limit=remaining)
+        # Only legacy reservations lack inventory identity.
         rows = g.db.execute(
             text(
-                "SELECT inventory_id, quantity_allocated FROM inventory "
-                " WHERE item_id = :iid AND warehouse_id = :wh "
-                "   AND quantity_allocated > 0 "
+                "SELECT inventory_id, bin_id, quantity_allocated - quantity_count_hold - quantity_reopened AS quantity_allocated "
+                " FROM inventory WHERE item_id = :iid AND warehouse_id = :wh "
+                "   AND quantity_allocated > quantity_count_hold + quantity_reopened "
                 " ORDER BY inventory_id ASC FOR UPDATE"
             ),
             {"iid": line.item_id, "wh": line.warehouse_id},
         ).fetchall()
+        pending = pending_sales_claims(g.db, line.item_id, line.warehouse_id)
         for inv in rows:
             if remaining <= 0:
                 break
-            dec = min(remaining, inv.quantity_allocated)
+            dec = min(remaining, inv.quantity_allocated - pending.get(inv.bin_id, 0))
+            if dec <= 0:
+                continue
             g.db.execute(
                 text(
                     "UPDATE inventory SET quantity_allocated = quantity_allocated - :q, "
@@ -2175,6 +2241,9 @@ def adjust_sales_order_line_allocation(so_id, so_line_id, validated):
                 {"q": dec, "iid": inv.inventory_id},
             )
             remaining -= dec
+        if remaining:
+            g.db.rollback()
+            return jsonify({"error": "Cannot release units held for count"}), 409
 
     if target == current:
         # A raise that found no free stock: nothing moved.
@@ -2209,6 +2278,7 @@ def adjust_sales_order_line_allocation(so_id, so_line_id, validated):
 @require_auth
 @require_admin_or_page_permission("fraud")
 @with_db
+@_require_order_warehouse
 def push_sales_order_to_queue(so_id):
     """Clear an auto-flagged fraud SO and return it to the picking
     queue. Only valid when status=FRAUD_REVIEW; any other current
@@ -2243,6 +2313,81 @@ def push_sales_order_to_queue(so_id):
     return jsonify({"so_id": so_id, "status": SO_OPEN})
 
 
+def _warehouse_reach():
+    """Only ADMIN has unrestricted access. An empty grant allows no sites."""
+    if g.current_user.get("role") == ROLE_ADMIN:
+        return None
+    return [int(w) for w in (g.current_user.get("warehouse_ids") or [])]
+
+
+def _emit_order_edit(so, username, final_status, edits):
+    so_id = so.so_id
+    so_source_external_id = (
+        resolve_source_external_id(g.db, "sales_order", so.external_id)
+        or str(so.external_id)
+    )
+    emit_event(
+        g.db,
+        event_type="salesorderedit.completed",
+        event_version=1,
+        aggregate_type="sales_order",
+        aggregate_id=so_id,
+        aggregate_external_id=so.external_id,
+        warehouse_id=so.warehouse_id,
+        source_txn_id=g.source_txn_id,
+        payload={
+            "sales_order_external_id": so_source_external_id,
+            "so_number": so.so_number,
+            "status": final_status,
+            "changes": [
+                {
+                    "field": field_changed,
+                    "old_value": str(old_value) if old_value is not None else None,
+                    "new_value": str(new_value) if new_value is not None else None,
+                }
+                for field_changed, old_value, new_value in edits
+            ],
+            "edited_by_user_external_id": get_user_external_id(g.db, username),
+            "edited_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        },
+    )
+
+
+@admin_bp.route("/sales-orders/<int:so_id>/reopen", methods=["POST"])
+@require_auth
+@require_admin_or_page_permission("sales-orders")
+@with_db
+def reopen_sale(so_id):
+    scope, params = warehouse_scope_clause()
+    so = g.db.execute(text(
+        f"SELECT * FROM sales_orders WHERE so_id=:sid {scope} FOR UPDATE"
+    ), {**params, "sid": so_id}).first()
+    if not so:
+        return jsonify({"error": "Sales order not found"}), 404
+    body = request.get_json(silent=True)
+    cancel_id = body.get("cancel_log_id") if isinstance(body, dict) else None
+    username = g.current_user["username"]
+    try:
+        reserved = reopen.reopen(g.db, so, cancel_id, username)
+    except ValueError as exc:
+        g.db.rollback()
+        return jsonify({"error": str(exc)}), 409
+    _emit_order_edit(so, username, SO_OPEN, [("status", SO_CANCELLED, SO_OPEN)])
+    g.db.commit()
+    return jsonify({"status": SO_OPEN, "reserved": reserved})
+
+
+def _stale_pick_cycle(so_id, body):
+    # Old clients still work until the first reopen. Lock before comparing
+    # so a second cancellation cannot race the physical return check.
+    scope, params = warehouse_scope_clause()
+    row = g.db.execute(text(
+        f"SELECT reopen_log_id FROM sales_orders WHERE so_id=:sid {scope} FOR UPDATE"
+    ), {**params, "sid": so_id}).first()
+    supplied = body.get("reopen_log_id") if isinstance(body, dict) else None
+    return row and (row.reopen_log_id != supplied or isinstance(supplied, bool))
+
+
 @admin_bp.route("/sales-orders/<int:so_id>/cancel", methods=["POST"])
 @require_auth
 @require_admin_or_page_permission("sales-orders")
@@ -2253,10 +2398,23 @@ def cancel_sales_order(so_id):
     per-status unwind, and SHIPPED rejection match the inbound path."""
     username = g.current_user["username"]
     try:
+        if _stale_pick_cycle(so_id, request.get_json(silent=True)):
+            return jsonify({"error": "Order was reopened. Refresh before continuing."}), 409
         result = _cancel_so(
             g.db, so_id=so_id, source="admin", username=username,
+            warehouse_ids=_warehouse_reach(),
         )
+        body = request.get_json(silent=True)
+        # A second operator may have cancelled before this physical count arrived.
+        # The confirmation service applies only the increase over prior verified totals.
+        if isinstance(body, dict) and "lines" in body:
+            confirm_cancelled_picks(g.db, so_id=so_id, username=username,
+                                    warehouse_ids=_warehouse_reach(), lines=body["lines"])
+    except CancelForbidden:
+        g.db.rollback()
+        return jsonify({"error": "Access denied for this warehouse"}), 403
     except CancelNotAllowed as exc:
+        g.db.rollback()
         if exc.current_status == "UNKNOWN":
             return jsonify({"error": "Sales order not found"}), 404
         return jsonify({
@@ -2282,11 +2440,35 @@ def cancel_sales_order(so_id):
     })
 
 
+@admin_bp.route("/sales-orders/<int:so_id>/confirm-cancel-picks", methods=["POST"])
+@require_auth
+@require_admin_or_page_permission("sales-orders")
+@with_db
+def confirm_cancel_picks(so_id):
+    body = request.get_json(silent=True)
+    try:
+        if _stale_pick_cycle(so_id, request.get_json(silent=True)):
+            return jsonify({"error": "Order was reopened. Refresh before continuing."}), 409
+        result = confirm_cancelled_picks(
+            g.db, so_id=so_id, username=g.current_user["username"],
+            warehouse_ids=_warehouse_reach(), lines=body.get("lines") if isinstance(body, dict) else None,
+        )
+    except CancelForbidden:
+        g.db.rollback()
+        return jsonify({"error": "Check warehouse access and receiving bin configuration"}), 403
+    except CancelNotAllowed as exc:
+        g.db.rollback()
+        return jsonify({"error": str(exc)}), 409
+    g.db.commit()
+    return jsonify(result)
+
+
 @admin_bp.route("/sales-orders/<int:so_id>/revert-status", methods=["POST"])
 @require_auth
 @require_admin_or_page_permission("sales-orders")
 @validate_body(RevertSalesOrderStatusRequest)
 @with_db
+@_require_order_warehouse
 def revert_sales_order_status(so_id, validated):
     """so-refinement: admin demotes an SO from PICKED/PACKED/SHIPPED
     back to an earlier status. Delegates to the shared service so the
@@ -2331,6 +2513,7 @@ def revert_sales_order_status(so_id, validated):
 @require_auth
 @require_admin_or_page_permission("sales-orders")
 @with_db
+@_require_order_warehouse
 def admin_pick_available_bins(so_id, so_line_id):
     """List bins where the SO line's item has available stock.
 
@@ -2410,6 +2593,7 @@ def admin_pick_available_bins(so_id, so_line_id):
 @require_admin_or_page_permission("sales-orders")
 @validate_body(AdminPickRequest)
 @with_db
+@_require_order_warehouse
 def admin_pick_sales_order(so_id, validated):
     """Apply a batched admin virtual pick to an OPEN sales order.
 
@@ -2605,12 +2789,17 @@ def _write_short_adjustment(db, *, item_id, warehouse_id, short_qty, reason_deta
 @require_admin_or_page_permission("sales-orders")
 @validate_body(PartialFulfillRequest)
 @with_db
+@_require_order_warehouse
 def partial_fulfill_sales_order(so_id, validated):
     """Ship what's pickable, create a backorder SO for the rest."""
     so = _select_so_for_partial_fulfill(g.db, so_id)
     if not so:
         return jsonify({"error": "Sales order not found"}), 404
 
+    if in_active_pick_batch(g.db, so_id):
+        return jsonify({"error": "Release the active pick batch first"}), 409
+    if reopen.has_reservations(g.db, so_id):
+        return jsonify({"error": "Use the pick queue for orders with standing reservations"}), 409
     if so.status not in (SO_OPEN, SO_PICKED):
         return jsonify({
             "error": f"Can only partial-fulfill OPEN or PICKED orders. Current: {so.status}",
@@ -2683,6 +2872,14 @@ def partial_fulfill_sales_order(so_id, validated):
     short_summary = []
     for entry, line in line_inputs:
         new_qty = line.quantity_ordered - entry.short_qty
+        # A scanner short already put the discrepancy into the count workflow.
+        # Its count may even have settled by now. Never debit another bin.
+        reported = g.db.execute(text("""
+            SELECT 1 FROM pick_tasks t LEFT JOIN wave_pick_breakdown w USING (pick_task_id)
+            WHERE COALESCE(w.so_line_id, t.so_line_id) = :lid AND t.status = 'SHORT'
+              AND COALESCE(w.short_quantity, t.quantity_to_pick - t.quantity_picked) > 0
+            LIMIT 1
+        """), {"lid": line.so_line_id}).first()
         if new_qty == 0:
             # Hard-delete shrunk-to-zero lines. Zero-qty rows break the
             # dockd payload + picker assumptions.
@@ -2699,7 +2896,7 @@ def partial_fulfill_sales_order(so_id, validated):
                 {"qty": new_qty, "sol_id": line.so_line_id},
             )
 
-        adj_qty = _write_short_adjustment(
+        adj_qty = 0 if reported else _write_short_adjustment(
             g.db,
             item_id=line.item_id,
             warehouse_id=so.warehouse_id,
@@ -2922,12 +3119,13 @@ def cancel_backorder(bo_so_id, validated):
             ),
         }), 400
 
+    scope, params = warehouse_scope_clause()
     bo = g.db.execute(
         text(
             "SELECT so_id, status, parent_so_id, order_type "
-            "  FROM sales_orders WHERE so_id = :sid"
+            f"  FROM sales_orders WHERE so_id = :sid {scope} FOR UPDATE"
         ),
-        {"sid": bo_so_id},
+        {"sid": bo_so_id, **params},
     ).fetchone()
     if not bo:
         return jsonify({"error": "Sales order not found"}), 404
@@ -2957,8 +3155,13 @@ def cancel_backorder(bo_so_id, validated):
         result = _cancel_so(
             g.db, so_id=bo_so_id, source="admin",
             username=g.current_user["username"],
+            warehouse_ids=_warehouse_reach(),
         )
+    except CancelForbidden:
+        g.db.rollback()
+        return jsonify({"error": "Access denied for this warehouse"}), 403
     except CancelNotAllowed as exc:
+        g.db.rollback()
         if exc.current_status == "UNKNOWN":
             return jsonify({"error": "Sales order not found"}), 404
         return jsonify({
@@ -3040,16 +3243,19 @@ def list_backorders():
         status_clause += " AND bo.warehouse_id = :wid"
         params["wid"] = warehouse_id
 
+    visible, scope_params = _visible_orders()
+    params.update(scope_params)
     rows = g.db.execute(
         text(
             f"""
+            WITH {visible}
             SELECT bo.so_id, bo.so_number, bo.warehouse_id, bo.status,
                    bo.customer_name, bo.backorder_opened_at,
                    bo.backorder_fulfillable_at,
                    parent.so_number AS parent_so_number,
                    EXTRACT(EPOCH FROM (NOW() - bo.backorder_opened_at))::bigint AS waiting_seconds
-              FROM sales_orders bo
-              LEFT JOIN sales_orders parent ON parent.so_id = bo.parent_so_id
+              FROM visible_orders bo
+              LEFT JOIN visible_orders parent ON parent.so_id = bo.parent_so_id
              WHERE {status_clause}
              ORDER BY bo.backorder_opened_at ASC
             """
@@ -3173,6 +3379,7 @@ def list_backorders():
 @require_auth
 @require_admin_or_page_permission("sales-orders")
 @with_db
+@_require_order_warehouse
 def admin_ship_sales_order(so_id):
     """Hand-stamp shipped quantity on a picked-but-unshipped sales order.
 
@@ -3241,6 +3448,7 @@ def admin_ship_sales_order(so_id):
 @require_admin_or_page_permission("sales-orders")
 @validate_body(CreateRmaRequest)
 @with_db
+@_require_order_warehouse
 def create_rma_route(so_id, validated):
     """Create the <orig>-RMA goods-in SO (order_type=return) for the selected
     return lines against the original SO. Operational only: no money or goods
@@ -3264,11 +3472,15 @@ def create_rma_route(so_id, validated):
 @require_admin_or_page_permission("sales-orders")
 @validate_body(ReceiveRmaRequest)
 @with_db
+@_require_order_warehouse
 def receive_return_route(so_id, validated):
     """Receive one item into one bin against the return SO (the <orig>-RMA at
     so_id): restocks inventory, advances the RMA status, and emits
     return.received with the destination bin/warehouse as the disposition
     signal a downstream ledger maps to its GL."""
+    allowed, denial = check_warehouse_access(validated.warehouse_id)
+    if not allowed:
+        return denial
     username = g.current_user["username"]
     try:
         result = _receive_rma(
@@ -3357,23 +3569,21 @@ def _release_so_line_allocation(db, so_line_id: int, warehouse_id: int) -> int:
     if not line or line.quantity_allocated == 0:
         return 0
 
+    if db.execute(text("""
+        SELECT 1 FROM wave_pick_breakdown w JOIN pick_tasks t USING (pick_task_id)
+        JOIN pick_batches b USING (batch_id)
+        WHERE (w.so_line_id = :line OR t.so_line_id = :line)
+          AND b.status IN ('OPEN', 'IN_PROGRESS')
+    """), {"line": so_line_id}).scalar():
+        raise ValueError("Release the active wave before changing this line")
     tasks = db.execute(
-        text(
-            "SELECT bin_id, quantity_to_pick FROM pick_tasks "
-            " WHERE so_line_id = :sol_id AND status = :task_status"
-        ),
+        text("SELECT item_id, bin_id, quantity_to_pick FROM pick_tasks "
+             " WHERE so_line_id = :sol_id AND status = :task_status FOR UPDATE"),
         {"sol_id": so_line_id, "task_status": TASK_PENDING},
     ).fetchall()
-    released_total = 0
+    released_total = reopen.release_line(db, so_line_id)
     for task in tasks:
-        db.execute(
-            text(
-                "UPDATE inventory "
-                "   SET quantity_allocated = GREATEST(0, quantity_allocated - :qty) "
-                " WHERE item_id = :iid AND bin_id = :bid"
-            ),
-            {"qty": task.quantity_to_pick, "iid": line.item_id, "bid": task.bin_id},
-        )
+        consume_reservation(db, task, warehouse_id, 0, cancel=True)
         released_total += task.quantity_to_pick
 
     db.execute(
@@ -3398,6 +3608,7 @@ def _release_so_line_allocation(db, so_line_id: int, warehouse_id: int) -> int:
 @require_admin_or_page_permission("sales-orders")
 @validate_body(AddSalesOrderLineRequest)
 @with_db
+@_require_order_warehouse
 def add_sales_order_line(so_id, validated):
     data = validated.model_dump()
 
@@ -3479,6 +3690,7 @@ def add_sales_order_line(so_id, validated):
 @require_admin_or_page_permission("sales-orders")
 @validate_body(UpdateSalesOrderLineRequest)
 @with_db
+@_require_order_warehouse
 def update_sales_order_line(so_id, so_line_id, validated):
     data = validated.model_dump()
 
@@ -3536,7 +3748,11 @@ def update_sales_order_line(so_id, so_line_id, validated):
     # leaves the existing allocation in place because the picker can
     # still fulfil it.
     if new_qty < line.quantity_allocated and line.quantity_allocated > 0:
-        released = _release_so_line_allocation(g.db, so_line_id, so.warehouse_id)
+        try:
+            released = _release_so_line_allocation(g.db, so_line_id, so.warehouse_id)
+        except ValueError as exc:
+            g.db.rollback()
+            return jsonify({"error": str(exc)}), 409
         if released > 0:
             write_audit_log(
                 g.db,
@@ -3585,6 +3801,7 @@ def update_sales_order_line(so_id, so_line_id, validated):
 @require_auth
 @require_admin_or_page_permission("sales-orders")
 @with_db
+@_require_order_warehouse
 def delete_sales_order_line(so_id, so_line_id):
     so = g.db.execute(
         text("SELECT so_id, status, warehouse_id FROM sales_orders WHERE so_id = :sid FOR UPDATE"),
@@ -3629,7 +3846,11 @@ def delete_sales_order_line(so_id, so_line_id):
 
     released = 0
     if line.quantity_allocated > 0:
-        released = _release_so_line_allocation(g.db, so_line_id, so.warehouse_id)
+        try:
+            released = _release_so_line_allocation(g.db, so_line_id, so.warehouse_id)
+        except ValueError as exc:
+            g.db.rollback()
+            return jsonify({"error": str(exc)}), 409
         if released > 0:
             write_audit_log(
                 g.db,
@@ -3680,7 +3901,9 @@ def get_short_picks():
     days = request.args.get("days", 30, type=int)
     warehouse_id = request.args.get("warehouse_id", type=int)
     wh_clause = "AND a.warehouse_id = :wid" if warehouse_id else ""
-    params = {"days": days}
+    scope, params = warehouse_scope_clause("a.warehouse_id")
+    wh_clause += f" {scope}"
+    params["days"] = days
     if warehouse_id:
         params["wid"] = warehouse_id
 

@@ -2,14 +2,16 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { View, Text, TouchableOpacity, ScrollView, TextInput, Modal, Vibration, Pressable, BackHandler, StyleSheet } from 'react-native';
 import ModeSelector from '../components/ModeSelector';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { uuid } from 'expo-modules-core';
 import ScanInput from '../components/ScanInput';
 import ErrorPopup from '../components/ErrorPopup';
 import PagedList from '../components/PagedList';
 import useBatchedReceive from '../hooks/useBatchedReceive';
 import useScreenError from '../hooks/useScreenError';
-import { orderReceiveLines, paginate } from '../utils/receiveLines';
+import { createReceiveCommands, countUnits } from '../utils/receiveCommand';
+import { receiveCandidates, lineKey, orderReceiveLines, paginate } from '../utils/receiveLines';
 import { useAuth } from '../auth/AuthContext';
-import client from '../api/client';
+import client, { getStoredApiUrl } from '../api/client';
 import ScreenHeader from '../components/ScreenHeader';
 import { colors, fonts, radii, screenStyles, buttonStyles, listStyles, doneStyles } from '../theme/styles';
 
@@ -22,7 +24,7 @@ const MODE_KEY = 'sentry_receive_mode';
 const LINE_PAGE_SIZE = 50;
 
 export default function ReceiveScreen({ navigation, route }) {
-  const { warehouseId } = useAuth();
+  const { user, warehouseId } = useAuth();
 
   // Phase: 'scan_pos' → 'receiving' → 'done'
   const [phase, setPhase] = useState('scan_pos');
@@ -34,6 +36,9 @@ export default function ReceiveScreen({ navigation, route }) {
   // Phase 2: Receiving
   const [currentPoIndex, setCurrentPoIndex] = useState(0);
   const [po, setPo] = useState(null);
+  // Async handlers outlive the render that created them.
+  const poRef = useRef(null);
+  poRef.current = po;
   const [lines, setLines] = useState([]);
   const [linePage, setLinePage] = useState(0);
   const [activeItem, setActiveItem] = useState(null);
@@ -45,22 +50,32 @@ export default function ReceiveScreen({ navigation, route }) {
   const [receivingBinCode, setReceivingBinCode] = useState('');
   const [showBinPicker, setShowBinPicker] = useState(false);
   const [binPickerValue, setBinPickerValue] = useState('');
-  const [allowOverReceiving, setAllowOverReceiving] = useState(true);
+  const [allowOverReceiving, setAllowOverReceiving] = useState(false);
+  const [lineChoices, setLineChoices] = useState([]);
   const [stagingBins, setStagingBins] = useState([]);
   // Track qty field focus to suppress scan input auto-refocus
   const [qtyFocused, setQtyFocused] = useState(false);
   // Track items that have already shown over-receive warning (show only once per item)
   const [overReceiveWarned, setOverReceiveWarned] = useState(new Set());
-  // Track receipt IDs created in this session for cancel/undo. The ref
-  // mirror lets the cancel handler read freshly-confirmed IDs right after
-  // draining the batch queue (optimistic confirms update state async).
-  const [sessionReceiptIds, setSessionReceiptIds] = useState([]);
-  const sessionReceiptIdsRef = useRef([]);
+  // Receipt IDs created in this session, by po_id: cancel takes one PO at a
+  // time. A ref, so the cancel handler reads freshly-confirmed IDs right
+  // after draining the batch queue.
+  const sessionReceiptIdsRef = useRef({});
   const addReceiptIds = useCallback((ids) => {
     if (!ids || ids.length === 0) return;
-    sessionReceiptIdsRef.current = [...sessionReceiptIdsRef.current, ...ids];
-    setSessionReceiptIds(sessionReceiptIdsRef.current);
+    const poId = poRef.current.po_id;
+    sessionReceiptIdsRef.current[poId] = [...(sessionReceiptIdsRef.current[poId] || []), ...ids];
   }, []);
+  // A receipt the server has not answered for. See utils/receiveCommand.js.
+  const [unconfirmed, setUnconfirmed] = useState(null);
+  const [commands] = useState(() => createReceiveCommands({
+    storage: AsyncStorage,
+    getSlot: async () => `sentry_receive_command:${await getStoredApiUrl()}:${user?.user_id}`,
+    post: (command) => client.post('/api/receiving/receive', command),
+    newKey: uuid.v4,
+    onUnconfirmed: setUnconfirmed,
+  }));
+  const submittingRef = useRef(false);
   // Modal state for replacing Alert.alert
   const [confirmModal, setConfirmModal] = useState({ visible: false, title: '', message: '', onConfirm: null, confirmText: 'OK', cancelText: 'Cancel' });
 
@@ -72,7 +87,7 @@ export default function ReceiveScreen({ navigation, route }) {
     client.get('/api/admin/settings/allow_over_receiving')
       .then((resp) => {
         const val = resp.data?.value;
-        setAllowOverReceiving(val !== 'false' && val !== false);
+        setAllowOverReceiving(val === 'true' || val === true);
       })
       .catch(() => {});
     // Load staging bins for the bin picker
@@ -99,6 +114,26 @@ export default function ReceiveScreen({ navigation, route }) {
         }
       })
       .catch(() => {});
+  }, []);
+
+  // Settle a receipt left unanswered when the app or screen last closed.
+  // New receipts queue behind it.
+  useEffect(() => {
+    commands.resume().then(async (command) => {
+      if (!command) return;
+      if (poRef.current) await refreshPO();
+      const n = countUnits(command);
+      setConfirmModal({
+        visible: true,
+        title: 'Earlier Receipt Recorded',
+        message: `${n} unit${n !== 1 ? 's' : ''} left unconfirmed last time are now recorded. Do not receive them again.`,
+        confirmText: 'OK',
+        cancelText: 'Close',
+        onConfirm: () => setConfirmModal((p) => ({ ...p, visible: false })),
+      });
+    }).catch((err) => {
+      showError(`An earlier receipt was not saved: ${err.response?.data?.error || err.message}`);
+    });
   }, []);
 
   // Auto-load PO if navigated from home screen scan
@@ -210,7 +245,8 @@ export default function ReceiveScreen({ navigation, route }) {
 
   const refreshPO = async () => {
     try {
-      const resp = await client.get(`/api/receiving/po/${encodeURIComponent(po.po_barcode || po.po_number)}`);
+      const current = poRef.current;
+      const resp = await client.get(`/api/receiving/po/${encodeURIComponent(current.po_barcode || current.po_number)}`);
       const updatedLines = resp.data.lines || [];
       setLines(updatedLines);
       setPo(resp.data.purchase_order || resp.data.po || resp.data);
@@ -223,14 +259,7 @@ export default function ReceiveScreen({ navigation, route }) {
   const poComplete = lines.length > 0 && lines.every((l) => l.quantity_received >= l.quantity_ordered);
 
   // Standard mode
-  const handleScanItemStandard = (barcode) => {
-    const match = lines.find(
-      (l) => l.upc === barcode || l.sku === barcode || l.item_barcode === barcode
-    );
-    if (!match) {
-      showError('Item not on this PO');
-      return;
-    }
+  const handleScanItemStandard = (match) => {
     const remaining = match.quantity_ordered - match.quantity_received;
     if (remaining <= 0 && !allowOverReceiving) {
       showError(`${match.sku} already fully received (${match.quantity_received}/${match.quantity_ordered})`);
@@ -259,10 +288,17 @@ export default function ReceiveScreen({ navigation, route }) {
   };
 
   const doReceiveStandard = async (qty) => {
+    if (submittingRef.current) return; // a second tap is not a second delivery
+    submittingRef.current = true;
     try {
-      const resp = await client.post('/api/receiving/receive', {
+      const resp = await commands.submit({
         po_id: po.po_id,
-        items: [{ item_id: activeItem.item_id, quantity: qty, bin_id: receivingBinId || activeItem.staging_bin_id || 1 }],
+        items: [{
+          item_id: activeItem.item_id,
+          po_line_id: activeItem.po_line_id,
+          quantity: qty,
+          bin_id: receivingBinId || activeItem.staging_bin_id || 1,
+        }],
         warehouse_id: warehouseId,
       });
 
@@ -275,7 +311,9 @@ export default function ReceiveScreen({ navigation, route }) {
       setActiveItem(null);
       setQuantity('');
     } catch (err) {
-      showError(err.response?.data?.error || 'Failed to receive');
+      showError(err.response?.data?.error || err.message || 'Failed to receive');
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -313,7 +351,7 @@ export default function ReceiveScreen({ navigation, route }) {
   // background, so the operator scans continuously (multiple/sec) instead
   // of waiting a full round-trip per scan.
   const submitBatch = useCallback(
-    (items) => client.post('/api/receiving/receive', {
+    (items) => commands.submit({
       po_id: po.po_id,
       items,
       warehouse_id: warehouseId,
@@ -325,10 +363,12 @@ export default function ReceiveScreen({ navigation, route }) {
     if (resp?.data?.receipt_ids) {
       addReceiptIds(resp.data.receipt_ids);
     }
+    // Lines may already include a replayed receipt.
+    if (resp?.data?.replayed) { refreshPO(); return; }
     // Fold the confirmed quantities into server-truth lines (no refetch).
     setLines((prev) => prev.map((l) => {
-      const conf = items.find((it) => it.item_id === l.item_id);
-      return conf ? { ...l, quantity_received: l.quantity_received + conf.quantity } : l;
+      const qty = items.reduce((s, it) => (lineKey(it) === lineKey(l) ? s + it.quantity : s), 0);
+      return qty ? { ...l, quantity_received: l.quantity_received + qty } : l;
     }));
   }, []);
 
@@ -343,7 +383,7 @@ export default function ReceiveScreen({ navigation, route }) {
   const {
     enqueue: enqueueReceive,
     getPending,
-    pending: pendingByItem,
+    pending: pendingByLine,
     pendingTotal,
     busy: syncing,
     drain: drainReceives,
@@ -354,8 +394,8 @@ export default function ReceiveScreen({ navigation, route }) {
   // page so only LINE_PAGE_SIZE rows mount regardless of PO size. Completed
   // lines sink, so remaining work stays on the first page.
   const orderedLines = useMemo(
-    () => orderReceiveLines(lines, pendingByItem),
-    [lines, pendingByItem]
+    () => orderReceiveLines(lines, pendingByLine),
+    [lines, pendingByLine]
   );
   const {
     pageItems: visibleLines,
@@ -363,44 +403,55 @@ export default function ReceiveScreen({ navigation, route }) {
     safePage: lineSafePage,
   } = paginate(orderedLines, linePage, LINE_PAGE_SIZE);
 
-  const processTurboScan = useCallback((barcode) => {
-    const match = lines.find(
-      (l) => l.upc === barcode || l.sku === barcode || l.item_barcode === barcode
-    );
-    if (!match) {
-      showError('Item not on this PO');
-      return;
-    }
-    const projected = match.quantity_received + getPending(match.item_id) + 1;
+  const processTurboScan = useCallback((match) => {
+    const projected = match.quantity_received + getPending(lineKey(match)) + 1;
     if (projected > match.quantity_ordered && !allowOverReceiving) {
       showError('Cannot receive more than ordered');
       return;
     }
     const binId = receivingBinId || match.staging_bin_id || 1;
-    enqueueReceive(match.item_id, { item_id: match.item_id, bin_id: binId });
+    enqueueReceive(lineKey(match), {
+      item_id: match.item_id, po_line_id: match.po_line_id, bin_id: binId,
+    });
     setTurboStatus(`${match.item_name}: ${projected} / ${match.quantity_ordered}`);
     if (projected >= match.quantity_ordered) {
       try { Vibration.vibrate(200); } catch {}
     }
-  }, [lines, allowOverReceiving, receivingBinId, enqueueReceive, getPending, showError]);
+  }, [allowOverReceiving, receivingBinId, enqueueReceive, getPending, showError]);
 
-  const handleScanItem = mode === 'turbo' ? processTurboScan : handleScanItemStandard;
+  const receiveLine = mode === 'turbo' ? processTurboScan : handleScanItemStandard;
+
+  const handleScanItem = (barcode) => {
+    const choices = receiveCandidates(lines, barcode, getPending);
+    if (!choices.length) return showError('Item not on this PO');
+    if (choices.length > 1) return setLineChoices(choices.map(lineKey));
+    receiveLine(choices[0]);
+  };
+
+  // Moving on would hide a receipt that may or may not be in stock.
+  const mustRetryFirst = () => {
+    if (unconfirmed) showError('Retry the unconfirmed receipt first');
+    return !!unconfirmed;
+  };
 
   const handleNextPO = async () => {
+    if (mustRetryFirst()) return;
     await drainReceives();
     loadPO(currentPoIndex + 1);
   };
 
   const handleSubmit = async () => {
+    if (mustRetryFirst()) return;
     await drainReceives();
     setPhase('done');
   };
 
   const handleCancel = () => {
+    if (mustRetryFirst()) return;
     setConfirmModal({
       visible: true,
       title: 'Cancel Receiving',
-      message: 'Are you sure? Items already received will not be saved.',
+      message: 'Are you sure? Items received on this PO in this session will be reversed.',
       confirmText: 'Cancel',
       cancelText: 'Stay',
       onConfirm: async () => {
@@ -408,16 +459,21 @@ export default function ReceiveScreen({ navigation, route }) {
         // Flush buffered/in-flight scans first so every receipt has an id,
         // then reverse them all.
         await drainReceives();
-        const ids = sessionReceiptIdsRef.current;
+        const poId = poRef.current?.po_id;
+        const ids = sessionReceiptIdsRef.current[poId] || [];
         if (ids.length > 0) {
           try {
             await client.post('/api/receiving/cancel', {
               receipt_ids: ids,
-              po_id: po?.po_id,
+              po_id: poId,
               warehouse_id: warehouseId,
             });
-          } catch {
-            // Best effort  -  still exit
+            delete sessionReceiptIdsRef.current[poId];
+          } catch (err) {
+            // Safe to repeat: a receipt is only ever reversed once.
+            showError(err.response?.data?.error || 'Cancel was not confirmed. Try again.');
+            await refreshPO();
+            return;
           }
         }
         navigation.goBack();
@@ -435,11 +491,21 @@ export default function ReceiveScreen({ navigation, route }) {
     setCurrentPoIndex(0);
     setTurboStatus('');
     resetReceives();
-    sessionReceiptIdsRef.current = [];
-    setSessionReceiptIds([]);
+    sessionReceiptIdsRef.current = {};
   };
 
   const handleExit = async () => {
+    if (unconfirmed) {
+      setConfirmModal({
+        visible: true,
+        title: 'Receipt Not Confirmed',
+        message: 'It is saved on this device and will be checked when you next open Receive. Scans made after it are not saved.',
+        confirmText: 'Leave',
+        cancelText: 'Stay',
+        onConfirm: () => navigation.goBack(),
+      });
+      return;
+    }
     if (phase === 'receiving') await drainReceives();
     navigation.goBack();
   };
@@ -464,12 +530,30 @@ export default function ReceiveScreen({ navigation, route }) {
         }
       />
 
+      {unconfirmed && (
+        <View style={styles.unconfirmedCard}>
+          <Text style={styles.unconfirmedText}>
+            {countUnits(unconfirmed.command)} received, not confirmed
+          </Text>
+          <Text style={styles.poDetail}>
+            The server did not answer. Do not scan them again. Retry cannot count them twice.
+          </Text>
+          <TouchableOpacity
+            style={[buttonStyles.buttonPrimary, { width: '100%', marginTop: 8 }, unconfirmed.sending && buttonStyles.buttonDisabled]}
+            onPress={commands.retry}
+            disabled={unconfirmed.sending}
+          >
+            <Text style={buttonStyles.buttonPrimaryText}>{unconfirmed.sending ? 'CHECKING...' : 'RETRY'}</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
       {/* Phase 1: Scan POs */}
       {phase === 'scan_pos' && (
         <>
           <View style={screenStyles.content}>
             <View style={{ padding: 16, paddingBottom: 0 }}>
-              <ScanInput placeholder="SCAN PO" onScan={handleScanPO} disabled={scanDisabled} />
+              <ScanInput placeholder="SCAN PO" onScan={handleScanPO} disabled={scanDisabled || !!unconfirmed} />
             </View>
 
             <View style={{ flex: 1, paddingHorizontal: 16 }}>
@@ -545,7 +629,7 @@ export default function ReceiveScreen({ navigation, route }) {
                 <ScanInput
                   placeholder="SCAN ITEM"
                   onScan={handleScanItem}
-                  disabled={scanDisabled || (mode === 'standard' && !!activeItem)}
+                  disabled={scanDisabled || lineChoices.length > 0 || !!unconfirmed || (mode === 'standard' && !!activeItem)}
                   suppressRefocus={qtyFocused}
                 />
 
@@ -645,6 +729,31 @@ export default function ReceiveScreen({ navigation, route }) {
           </TouchableOpacity>
         </View>
       )}
+
+      <Modal visible={lineChoices.length > 0 && !unconfirmed} transparent
+        onRequestClose={() => setLineChoices([])}>
+        <View style={styles.confirmOverlay}>
+          <View style={[styles.confirmCard, { maxHeight: '80%' }]}>
+            <Text style={styles.confirmTitle}>Choose PO line</Text>
+            <ScrollView>
+              {lines.filter((line) => lineChoices.includes(lineKey(line))).map((line) => (
+                <TouchableOpacity key={lineKey(line)} style={listStyles.row}
+                  onPress={() => {
+                    setLineChoices([]);
+                    receiveLine(line);
+                  }}>
+                  <Text style={styles.confirmMessage}>
+                    {line.sku} · Line {line.line_number ?? line.po_line_id} · ID {line.po_line_id} · {line.quantity_received + getPending(lineKey(line))}/{line.quantity_ordered}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+            <TouchableOpacity style={styles.confirmButton} onPress={() => setLineChoices([])}>
+              <Text style={styles.confirmButtonText}>DISMISS</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
       {/* Mode selector modal */}
       <ModeSelector
@@ -787,6 +896,11 @@ const styles = StyleSheet.create({
   },
   turboText: { fontFamily: fonts.mono, fontSize: 14, fontWeight: '600', color: colors.success },
   turboPending: { fontFamily: fonts.mono, fontSize: 11, color: colors.textMuted, marginTop: 4 },
+  unconfirmedCard: {
+    borderWidth: 1.5, borderColor: colors.copper, borderRadius: radii.card,
+    padding: 12, margin: 16, marginBottom: 0,
+  },
+  unconfirmedText: { fontFamily: fonts.mono, fontSize: 14, fontWeight: '700', color: colors.copper },
   receiveCard: {
     borderWidth: 1.5, borderColor: colors.accentRed, borderRadius: radii.card,
     padding: 12, marginBottom: 10,

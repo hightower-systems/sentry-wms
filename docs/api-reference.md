@@ -304,10 +304,14 @@ Record receipt of items from a PO into specified bins. Validates bin belongs to 
 |-------|------|----------|
 | po_id | integer | yes |
 | items | array | yes |
+| idempotency_key | UUID v4 | no, but required to retry safely |
 | items[].item_id | integer | yes |
+| items[].po_line_id | integer | when the PO has the item on more than one line |
 | items[].quantity | integer | yes (> 0) |
 | items[].bin_id | integer | yes |
 | items[].lot_number | string | no |
+
+Generate one `idempotency_key` per intended delivery and save it before sending. If the response is lost, send the same body again. The server returns the original result with `"replayed": true` and changes nothing. A failed receive leaves the key free. Without a key, a repeat books a second receipt. Keys do not expire.
 
 **Response (200):**
 
@@ -320,13 +324,19 @@ Record receipt of items from a PO into specified bins. Validates bin belongs to 
 }
 ```
 
-**Errors:** 400 (invalid data, over-receipt blocked), 403 (warehouse access), 404 (PO/bin not found)
+**Errors:** 400 (invalid data, `allow_over_receiving` is missing or disabled and the quantity exceeds what remains, `ambiguous_line` when `po_line_id` is needed), 403 (warehouse access), 404 (PO/bin not found), 409 (`idempotency_conflict`, the key was used with a different body)
 
 ```bash
+# Run once per delivery. Save this request before sending it.
+request=$(python3 -c 'import json, uuid
+print(json.dumps({"po_id": 1, "idempotency_key": str(uuid.uuid4()),
+                  "items": [{"item_id": 1, "quantity": 10, "bin_id": 1}]}))')
+
+# On a lost response, repeat only this curl command with the saved request.
 curl -X POST http://localhost:5000/api/receiving/receive \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"po_id": 1, "items": [{"item_id": 1, "quantity": 10, "bin_id": 1}]}'
+  -d "$request"
 ```
 
 ---
@@ -334,6 +344,8 @@ curl -X POST http://localhost:5000/api/receiving/receive \
 ### POST /api/receiving/cancel
 
 Reverse receipts by receipt IDs. Undoes inventory additions and updates PO line quantities. As of v1.10.3, `po_id` is required and the cancel is refused -- before any inventory, PO line, or receipt row is touched -- when any listed receipt belongs to a different PO (400 with the mismatched receipt_ids).
+
+All or nothing. If any receipt's units have left the bin they were received into, or are reserved, the call returns 409 with `kind: "stock_moved"` and the affected receipts, and reverses nothing. Repeating a cancel is safe: `already_reversed` lists receipts an earlier call reversed. Reversed receipts are kept in `receipt_reversals`.
 
 - **Auth required:** Yes
 
@@ -347,7 +359,7 @@ Reverse receipts by receipt IDs. Undoes inventory additions and updates PO line 
 **Response (200):**
 
 ```json
-{ "message": "Cancelled 2 receipt(s)", "reversed": 2 }
+{ "message": "Cancelled 2 receipt(s)", "reversed": 2, "already_reversed": [] }
 ```
 
 ```bash
@@ -1195,6 +1207,8 @@ Returns: `open_pos`, `pending_receipts`, `items_awaiting_putaway`, `open_sos`, `
 | GET | `/api/admin/settings` | Get all settings |
 | GET | `/api/admin/settings/{key}` | Get single setting |
 | PUT | `/api/admin/settings` | Update settings (`settings` object with key-value pairs) |
+
+Over-receiving defaults to off. Migration 085 switches previously enabled sites off once because older installs seeded this setting on while the API refused overages. Review the setting after upgrading and enable it explicitly if needed.
 
 Available settings: `require_packing_before_shipping`, `count_show_expected`, `allow_over_receiving`, `default_receiving_bin`, `require_count_approval_separation`
 

@@ -16,7 +16,7 @@ from constants import (
     ALL_OVERRIDE_KEYS,
     ALL_PAGE_KEYS,
 )
-from middleware.auth_middleware import require_admin_or_page_permission, require_auth
+from middleware.auth_middleware import check_warehouse_access, require_admin_or_page_permission, require_auth
 from middleware.db import with_db
 from routes.admin import VALID_ROLES, admin_bp
 from schemas.inventory_adjustments import DirectAdjustmentRequest, ReviewAdjustmentsRequest
@@ -28,6 +28,7 @@ from schemas.users import (
 )
 from services.audit_service import write_audit_log
 from services.events_service import emit_event, get_user_external_id, resolve_source_external_id
+from services.pick_stock import release_count_hold
 from services.auth_service import validate_password
 from services.inventory_service import (
     add_inventory,
@@ -865,11 +866,20 @@ def review_adjustments(validated):
 
     approved = 0
     rejected = 0
+    held_for_recount = []
     # (warehouse_id, item_id, source) tuples this batch increased stock for.
     # A set, so approving two adjustments for the same item runs the backorder
     # matcher once rather than once per decision.
     _released_pairs = set()
     _deferred_notifications = []
+
+    # Competing reviewers may send the same decisions in opposite order.
+    # Lock the rows consistently, then preserve the requested application order.
+    if len(data["decisions"]) > 1:
+        g.db.execute(text("""
+            SELECT adjustment_id FROM inventory_adjustments
+            WHERE adjustment_id = ANY(:ids) ORDER BY adjustment_id FOR UPDATE
+        """), {"ids": [d["adjustment_id"] for d in data["decisions"]]}).all()
 
     for decision in data["decisions"]:
         adj_id = decision.get("adjustment_id")
@@ -894,6 +904,11 @@ def review_adjustments(validated):
         if not row or row.status != ADJ_PENDING:
             continue
 
+        allowed, denied = check_warehouse_access(row.warehouse_id)
+        if not allowed:
+            g.db.rollback()
+            return denied
+
         # Separation of duties check for cycle count adjustments
         is_self_approval = row.cycle_count_id and row.adjusted_by == g.current_user["username"]
         if is_self_approval and action == "approve":
@@ -905,14 +920,65 @@ def review_adjustments(validated):
                 return jsonify({"error": "Cannot approve your own cycle count"}), 403
 
         if action == "approve":
-            # Apply the inventory adjustment
-            existing = g.db.execute(
-                text("SELECT inventory_id, quantity_on_hand FROM inventory WHERE item_id = :iid AND bin_id = :bid"),
-                {"iid": row.item_id, "bid": row.bin_id},
-            ).fetchone()
+            # A count line identifies a bin and item, never a lot. Lock the
+            # current balance before applying the observed delta. Never emit
+            # the full delta after applying only part of a deduction.
+            key = {"iid": row.item_id, "bid": row.bin_id, "wid": row.warehouse_id}
+            g.db.execute(text("SELECT pg_advisory_xact_lock(:iid, :bid)"), key)
+            target = g.db.execute(text("""
+                SELECT i.is_lot_tracked FROM items i CROSS JOIN bins b
+                WHERE i.item_id = :iid AND b.bin_id = :bid
+                  AND b.warehouse_id = :wid AND b.is_active
+                FOR SHARE OF b
+            """), key).fetchone()
+            balances = g.db.execute(text("""
+                SELECT inventory_id, warehouse_id, quantity_on_hand, quantity_allocated,
+                       quantity_count_hold, lot_number
+                FROM inventory WHERE item_id = :iid AND bin_id = :bid
+                ORDER BY inventory_id FOR UPDATE
+            """), key).fetchall() if target else []
+            existing = balances[0] if len(balances) == 1 else None
+            on_hand = existing.quantity_on_hand if existing else 0
+            new_qty = on_hand + row.quantity_change
+            reserved = existing.quantity_allocated if existing else 0
+            if existing and row.cycle_count_id:
+                reserved -= existing.quantity_count_hold
+            reason = None
+            if not target or (existing and existing.warehouse_id != row.warehouse_id):
+                reason = "Verify the warehouse and active bin."
+            elif target.is_lot_tracked or len(balances) > 1 or (existing and existing.lot_number is not None):
+                reason = "Resolve the lot or multiple stock records before approval."
+            elif row.quantity_change < 0 and new_qty < reserved:
+                reason = "Recount the bin. There is not enough unreserved stock."
+            elif row.cycle_count_id and not g.db.execute(text("""
+                SELECT 1 FROM cycle_counts c JOIN cycle_count_lines l USING (count_id)
+                WHERE c.count_id=:cid AND c.warehouse_id=:wid AND c.bin_id=:bid AND l.item_id=:iid
+                  AND c.snapshot_checked AND l.scanned AND l.counted_quantity-l.expected_quantity=:delta
+            """), {**key, "cid": row.cycle_count_id, "delta": row.quantity_change}).scalar():
+                reason = "Count timing is uncertain. Recount the bin."
+            elif row.cycle_count_id and g.db.execute(text("""
+                SELECT 1 FROM cycle_counts c JOIN cycle_count_lines l USING (count_id)
+                WHERE c.warehouse_id=:wid AND c.bin_id=:bid AND l.item_id=:iid
+                  AND c.snapshot_checked AND l.scanned AND c.count_id > :cid
+                LIMIT 1
+            """), {**key, "cid": row.cycle_count_id}).scalar():
+                # Count IDs order snapshots, regardless of submission/review order.
+                # Even a matching count supersedes the old delta. An omitted item does not.
+                reason = "A newer count covers this item. Reject this older adjustment."
+            if reason:
+                held_for_recount.append({"adjustment_id": adj_id, "reason": reason})
+                continue
 
+            # Only release a short-pick hold once every balance check passed.
+            if row.cycle_count_id:
+                try:
+                    release_count_hold(g.db, row.cycle_count_id, row.item_id, row.bin_id,
+                                       row.warehouse_id, adjustment=row.quantity_change)
+                except ValueError as exc:
+                    # release_count_hold validates before writing anything.
+                    held_for_recount.append({"adjustment_id": adj_id, "reason": str(exc)})
+                    continue
             if existing:
-                new_qty = max(0, existing.quantity_on_hand + row.quantity_change)
                 g.db.execute(
                     text("UPDATE inventory SET quantity_on_hand = :qty, updated_at = NOW() WHERE inventory_id = :inv_id"),
                     {"qty": new_qty, "inv_id": existing.inventory_id},
@@ -1098,7 +1164,7 @@ def review_adjustments(validated):
             event_type=event_type, payload=payload, warehouse_id=wid,
         )
 
-    return jsonify({"approved": approved, "rejected": rejected})
+    return jsonify({"approved": approved, "rejected": rejected, "held_for_recount": held_for_recount})
 
 
 # ── Direct Inventory Adjustments ─────────────────────────────────────────────

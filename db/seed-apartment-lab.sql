@@ -109,7 +109,7 @@ INSERT INTO inventory (item_id, bin_id, warehouse_id, quantity_on_hand) VALUES
 -- ============================================================
 -- Admin user is created with an unusable placeholder password_hash. The
 -- seed.sh wrapper MUST run immediately after this file and overwrite the
--- hash with a random password (logged to stdout for the operator) before
+-- hash with the configured initial password before
 -- the API is reachable. Running this SQL directly (bypassing seed.sh)
 -- leaves the admin account unable to authenticate, which is the safe
 -- default. See V-069 in the Phase 6 security audit.
@@ -122,7 +122,7 @@ VALUES ('admin', 'SEED_SCRIPT_WILL_REPLACE_THIS', 'Admin User', 'ADMIN', 1, '{}'
 INSERT INTO app_settings (key, value) VALUES ('session_timeout_hours', '8');
 INSERT INTO app_settings (key, value) VALUES ('require_packing_before_shipping', 'true');
 INSERT INTO app_settings (key, value) VALUES ('default_receiving_bin', '1');
-INSERT INTO app_settings (key, value) VALUES ('allow_over_receiving', 'true');
+INSERT INTO app_settings (key, value) VALUES ('allow_over_receiving', 'false');
 
 -- ============================================================
 -- PURCHASE ORDERS (5 total)

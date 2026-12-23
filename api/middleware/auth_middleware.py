@@ -519,11 +519,13 @@ def require_wms_token(f):
             # path by doing the same get_by_hash a real attempt
             # would trigger. The lookup uses a sentinel hash that
             # cannot exist in the DB so no real row ever matches.
-            token_cache.get_by_hash("0" * 64)
+            token_cache.get_by_hash("0" * 64, fresh=True)
             _INVALID_LOGGER.debug("wms_token: missing header")
             return jsonify({"error": "invalid_token"}), 401
         token_hash = _hash_token(raw)
-        row = token_cache.get_by_hash(token_hash)
+        # A different worker may have committed revocation, rotation or a
+        # narrower grant even when neither notification channel has fired.
+        row = token_cache.get_by_hash(token_hash, fresh=True)
         if not row:
             _INVALID_LOGGER.debug("wms_token: unknown hash")
             return jsonify({"error": "invalid_token"}), 401
@@ -548,7 +550,7 @@ def require_wms_token(f):
                 row.get("token_id"),
             )
             return jsonify({"error": "invalid_token"}), 401
-        if row.get("expires_at") and datetime.now(timezone.utc) > row["expires_at"]:
+        if row.get("expires_at") and datetime.now(timezone.utc) >= row["expires_at"]:
             _INVALID_LOGGER.debug(
                 "wms_token: expired token_id=%s", row.get("token_id")
             )

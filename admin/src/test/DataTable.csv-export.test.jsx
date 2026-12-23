@@ -129,3 +129,14 @@ describe('DataTable CSV export', () => {
     expect(csv).toContain('CLOSED');
   });
 });
+
+it('downloads only declared columns and quotes formula-like text', () => {
+  const columns = [{ key: 'name', label: 'Name' }, { key: 'status', label: 'Status' }];
+  const rows = [{
+    name: '=synthetic', status: 'active', token: 'synthetic-plaintext',
+    token_hash: 'synthetic-digest', password: 'synthetic-password',
+  }];
+  const view = renderTable(columns, rows);
+  const csv = captureExportedCsv(view.getByText('Export CSV'));
+  expect(csv).toBe('Name,Status\n"\'=synthetic","active"');
+});

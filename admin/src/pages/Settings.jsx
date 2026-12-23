@@ -69,7 +69,7 @@ export default function Settings() {
       // Set defaults for missing settings
       if (!('count_show_expected' in initial)) initial.count_show_expected = 'true';
       if (!('require_packing_before_shipping' in initial)) initial.require_packing_before_shipping = 'true';
-      if (!('allow_over_receiving' in initial)) initial.allow_over_receiving = 'true';
+      if (!('allow_over_receiving' in initial)) initial.allow_over_receiving = 'false';
       if (!('default_receiving_bin' in initial)) initial.default_receiving_bin = '';
       if (!('require_count_approval_separation' in initial)) initial.require_count_approval_separation = 'false';
       // Picking-ticket / packing-slip branding. All default to empty so a

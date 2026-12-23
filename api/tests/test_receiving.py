@@ -15,6 +15,12 @@ def _query_val(sql, params=None):
     return row[0] if row else None
 
 
+def _disallow_over_receiving():
+    get_raw_connection().cursor().execute(
+        "UPDATE app_settings SET value = 'false' WHERE key = 'allow_over_receiving'"
+    )
+
+
 class TestPOLookup:
     def test_lookup_po_by_barcode(self, client, auth_headers):
         resp = client.get("/api/receiving/po/PO-2026-001", headers=auth_headers)
@@ -160,8 +166,9 @@ class TestReceiveItems:
         resp = client.post("/api/receiving/receive", json=payload, headers=auth_headers)
         assert resp.status_code == 400
 
-    def test_receive_over_receipt_blocked_by_default(self, client, auth_headers, seed_data):
-        # PO line 1 has 100 ordered. Receiving 110 is blocked unless allow_over_receipt=true.
+    def test_receive_over_receipt_blocked_when_switched_off(self, client, auth_headers, seed_data):
+        # PO line 1 has 100 ordered. Receiving 110 is blocked when allow_over_receiving=false.
+        _disallow_over_receiving()
         payload = {
             "po_id": 1,
             "items": [{"item_id": 1, "quantity": 110, "bin_id": seed_data["staging_bin_id"]}],
@@ -258,6 +265,7 @@ class TestBatchedReceive:
 
     def test_batch_over_receipt_rolls_back_atomically(self, client, auth_headers, seed_data):
         bid = seed_data["staging_bin_id"]
+        _disallow_over_receiving()
         # Snapshot pre-call line state for items 1, 2, 3.
         before = {}
         for item_id in (1, 2, 3):
@@ -268,7 +276,7 @@ class TestBatchedReceive:
             )
 
         # Item 1 over-receives (ordered 100, request 150) with
-        # allow_over_receipt unset -> the handler returns 400 inside the
+        # allow_over_receiving off -> the handler returns 400 inside the
         # loop without committing, so the whole batch is rejected. Items
         # 2 and 3 are later in the batch and are never reached; none of
         # the three lines may change and no receipts may land.

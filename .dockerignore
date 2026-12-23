@@ -36,3 +36,16 @@ package*.json
 .vscode/
 .idea/
 *.swp
+
+# Keep operator-specific configuration and local backup material out of image builds.
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.dump
+**/*.sql.gz
+**/.aws
+**/.ssh

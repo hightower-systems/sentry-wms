@@ -128,6 +128,8 @@ ALL_TABLES = [
     "transfer_order_lines",
     "transfer_orders",
     "bin_transfers",
+    "receiving_commands",
+    "receipt_reversals",
     "item_receipts",
     "sales_order_lines",
     "sales_orders",

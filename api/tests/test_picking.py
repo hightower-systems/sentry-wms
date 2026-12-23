@@ -172,7 +172,7 @@ class TestConfirmPick:
         assert resp.status_code == 400
         assert "Wrong item" in resp.get_json()["error"]
 
-    def test_confirm_pick_already_picked(self, client, auth_headers):
+    def test_confirm_pick_matching_retry(self, client, auth_headers):
         create_resp = _create_batch(client, auth_headers)
         batch_id = create_resp.get_json()["batch_id"]
 
@@ -180,7 +180,7 @@ class TestConfirmPick:
         task = next_resp.get_json()
 
         # Pick it once
-        client.post(
+        original = client.post(
             "/api/picking/confirm",
             json={
                 "pick_task_id": task["pick_task_id"],
@@ -200,8 +200,8 @@ class TestConfirmPick:
             },
             headers=auth_headers,
         )
-        assert resp.status_code == 400
-        assert "already" in resp.get_json()["error"].lower()
+        assert original.status_code == resp.status_code == 200
+        assert original.get_json() == resp.get_json()
 
     def test_confirm_pick_audit_details_carry_expected_and_picked(self, client, auth_headers):
         create_resp = _create_batch(client, auth_headers)

@@ -30,7 +30,7 @@ The request body is a single-event JSON object identical to a polling response p
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `event_id` | int64 | Server-side `BIGSERIAL` from `integration_events`. Monotonic in commit order via the v1.5 `visible_at` trigger. **This is the only safe dedupe key.** See [Dedupe contract](#dedupe-contract). |
+| `event_id` | int64 | Server-side id from `integration_events`, assigned in commit order. **This is the only safe dedupe key.** See [Dedupe contract](#dedupe-contract). |
 | `event_type` | string | One of the catalog values returned by `GET /api/v1/events/types` (`ship.confirmed`, `pick.confirmed`, `receipt.completed`, `inventoryadjusted.completed`, `cycle_count.adjusted`, `inventorytransfer.completed`, `pack.confirmed`, `salesorderedit.completed`, `return.received`). |
 | `event_version` | int | Schema version. The full JSON Schema is at `api/schemas_v1/events/<event_type>/<version>.json` in the Sentry repo and served at `GET /api/v1/events/schema/<type>/<version>` for runtime fetches. |
 | `event_timestamp` | RFC 3339 string | When the warehouse operation that produced the event happened. Distinct from `X-Sentry-Timestamp`, which reflects dispatch (or replay) time. |
@@ -140,13 +140,15 @@ The `raw_body` argument MUST be the exact bytes the dispatcher sent. If your web
 
 **Dedupe on `event_id`. Never on `source_txn_id`. Never on `delivery_id`.**
 
-`event_id` is a server-generated `BIGSERIAL` made monotonic in commit order by the `visible_at` trigger. Two deliveries of the same event always carry the same `event_id`; two different events always carry different `event_id`s.
+`event_id` is server-generated and final when the warehouse transaction commits, so ids follow commit order (migration 086; see `docs/runbooks/event-commit-order.md` for deployments upgraded from earlier releases). Two deliveries of the same event always carry the same `event_id`; two different events always carry different `event_id`s.
 
 `source_txn_id` is set from the `X-Request-ID` header on the inbound HTTP request that produced the event. It is a Sentry-internal idempotency key for collapsing retries of the *same* request, exposed on the wire for distributed-tracing correlation. An authenticated caller inside the Sentry deployment can set it to an arbitrary UUID. A consumer that dedupes on `source_txn_id` alone trusts a value an attacker can steer; one legitimate caller with a deterministic `X-Request-ID` pattern is enough to poison downstream dedupe.
 
 `delivery_id` (the integer in `X-Sentry-Delivery-Id`) changes on every retry and on every replay, so deduping on it would process the same event multiple times.
 
 The correct shape: track the largest `event_id` your endpoint has successfully applied (in your own database, transactionally with whatever side effect the event triggers); on every incoming webhook, treat any `event_id` less than or equal to that watermark as already-processed and ignore.
+
+A watermark alone cannot accept a dead-lettered event that an operator replays later, because newer events have already moved it. If you need those replays, record each applied `event_id` and check that instead.
 
 This contract matches the v1.5 polling contract documented at `docs/events/README.md`.
 
@@ -160,7 +162,7 @@ The replay-protection window also bounds the value of a stolen webhook: an attac
 
 ## Latency characteristics
 
-Sentry's outbound dispatcher enforces a **2-second visibility floor** between when a warehouse operation commits and when its event becomes eligible for dispatch. The floor is inherited from the v1.5 cursor semantics that the polling endpoint also depends on; it absorbs the deferred-trigger / commit-order skew between the moment `visible_at` is set on an `integration_events` row and the moment a separate session can read that row in commit order. Without the floor, a poll or dispatch could observe an event whose `event_id` is greater than a not-yet-visible neighbor and advance the cursor past a hole; the floor closes that race at the cost of a fixed delay.
+Sentry's outbound dispatcher enforces a **2-second visibility floor** between when a warehouse operation commits and when its event becomes eligible for dispatch. The floor is inherited from the v1.5 polling endpoint. It does not provide ordering: ids are assigned in commit order, so a cursor cannot pass an event that has yet to commit.
 
 What this means for the consumer:
 
@@ -242,7 +244,7 @@ Two ceilings auto-pause the subscription:
 
 A paused subscription does not retry, does not advance the cursor, and does not publish new deliveries. The admin resumes via the admin panel after triaging the DLQ; resume publishes a `resumed` event on the cross-worker pubsub channel and the dispatcher picks up where it stopped.
 
-Your endpoint can detect a long pause by watching for a gap in `event_id`s after a sustained outage. Sentry will not silently drop events: the dispatcher's cursor stays at the last terminal delivery until you triage and resume.
+Gaps in `event_id`s are normal and do not indicate a missed event. Sentry will not silently drop events: the dispatcher's cursor stays at the last terminal delivery until you triage and resume.
 
 ## Ceiling changes do not auto-resume
 

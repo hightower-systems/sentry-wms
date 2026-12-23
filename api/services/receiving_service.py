@@ -1,4 +1,4 @@
-"""Receiving shared service: admin unreceive path.
+"""Receiving shared service: replay claims, reversal helpers, admin unreceive.
 
 Mirrors the structure of sales_order_service.py: route handlers are
 thin, this module owns the multi-table reversal so the inventory walk,
@@ -7,9 +7,12 @@ transaction. The session-wide cancel path in api/routes/receiving.py
 (used by the mobile receive screen) is intentionally NOT consolidated
 here -- it predates the outbound event contract and operates on a list
 of receipt_ids in one tap, whereas record_unreceive targets a single
-receipt for the admin double-scan-undo flow.
+receipt for the admin double-scan-undo flow. Both take the PO row lock
+first and share take_from_receipt_bin and archive_receipt.
 """
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -52,6 +55,108 @@ class UnreceiveError(Exception):
         super().__init__(message)
         self.kind = kind
         self.context = context
+
+
+class ReceiveKeyConflict(Exception):
+    """The key already names a different receive."""
+
+
+def claim_receive_command(db, *, command, username: str) -> Optional[Dict[str, Any]]:
+    """Claim command.idempotency_key, or return the result it already produced.
+
+    The caller has authorized and locked the PO. The claim is part of the
+    caller's transaction, so a refused or failed receive leaves the key free.
+    An overlapping request with the same key waits on the primary key until
+    this one commits or rolls back.
+    """
+    key = str(command.idempotency_key)
+    # exclude_none: an optional field added later must not change the hash of
+    # a command already stored on a device.
+    body = command.model_dump(mode="json", exclude_none=True, exclude={"idempotency_key"})
+    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    claimed = db.execute(
+        text(
+            "INSERT INTO receiving_commands (idempotency_key, po_id, request_sha256, created_by) "
+            "VALUES (:key, :pid, :digest, :user) "
+            "ON CONFLICT (idempotency_key) DO NOTHING RETURNING 1"
+        ),
+        {"key": key, "pid": command.po_id, "digest": digest, "user": username},
+    ).fetchone()
+    if claimed:
+        return None
+    prior = db.execute(
+        text("SELECT request_sha256, response FROM receiving_commands WHERE idempotency_key = :key"),
+        {"key": key},
+    ).fetchone()
+    if prior.request_sha256 != digest:
+        raise ReceiveKeyConflict()
+    return prior.response
+
+
+def store_receive_result(db, key, result: Dict[str, Any]) -> None:
+    db.execute(
+        text(
+            "UPDATE receiving_commands SET response = CAST(:response AS jsonb) "
+            " WHERE idempotency_key = :key"
+        ),
+        {"key": str(key), "response": json.dumps(result)},
+    )
+
+
+def take_from_receipt_bin(db, receipt) -> int:
+    """Remove up to the receipt quantity from the bin and lot it was booked
+    into, leaving reserved units alone. Returns the quantity removed."""
+    inv = db.execute(
+        text(
+            "SELECT inventory_id, "
+            "       GREATEST(0, quantity_on_hand - quantity_allocated) AS avail "
+            "  FROM inventory "
+            " WHERE item_id = :iid AND bin_id = :bid AND warehouse_id = :wid "
+            "   AND lot_number IS NOT DISTINCT FROM :lot "
+            " FOR UPDATE"
+        ),
+        {
+            "iid": receipt.item_id,
+            "bid": receipt.bin_id,
+            "wid": receipt.warehouse_id,
+            "lot": receipt.lot_number,
+        },
+    ).fetchone()
+    take = min(receipt.quantity_received, inv.avail) if inv else 0
+    if take > 0:
+        db.execute(
+            text(
+                "UPDATE inventory "
+                "   SET quantity_on_hand = quantity_on_hand - :d, "
+                "       updated_at = NOW() "
+                " WHERE inventory_id = :id"
+            ),
+            {"d": take, "id": inv.inventory_id},
+        )
+    return take
+
+
+def archive_receipt(
+    db, receipt_id: int, *, source: str, username: str,
+    bin_decrements: list, stock_moved: bool = False, reason: Optional[str] = None,
+) -> None:
+    """Move a reversed receipt out of item_receipts, keeping the row."""
+    db.execute(
+        text(
+            """
+            WITH gone AS (DELETE FROM item_receipts WHERE receipt_id = :rid RETURNING *)
+            INSERT INTO receipt_reversals
+                (receipt_id, po_id, receipt, source, bin_decrements, stock_moved, reason, reversed_by)
+            SELECT gone.receipt_id, gone.po_id, to_jsonb(gone), :source,
+                   CAST(:bins AS jsonb), :moved, :reason, :user
+              FROM gone
+            """
+        ),
+        {
+            "rid": receipt_id, "source": source, "bins": json.dumps(bin_decrements),
+            "moved": stock_moved, "reason": reason, "user": username,
+        },
+    )
 
 
 def recompute_po_status(db, po_id: int) -> str:
@@ -136,8 +241,17 @@ def record_unreceive(
     context exists (matches complete_batch / record_admin_pick).
 
     Returns dict with receipt_id, po_id, po_status (post-recompute),
-    quantity_reversed, and per-bin decrement list for the audit.
+    quantity_reversed, per-bin decrement list for the audit, and
+    stock_moved when any unit came from another bin.
     """
+    # Same order as receive and cancel: PO, receipt, stock.
+    db.execute(
+        text(
+            "SELECT 1 FROM purchase_orders WHERE po_id = "
+            "(SELECT po_id FROM item_receipts WHERE receipt_id = :rid) FOR UPDATE"
+        ),
+        {"rid": receipt_id},
+    )
     receipt = db.execute(
         text(
             "SELECT receipt_id, external_id, po_id, po_line_id, "
@@ -173,9 +287,10 @@ def record_unreceive(
             "  SUM(GREATEST(0, quantity_on_hand - quantity_allocated)), 0"
             ") AS avail "
             "  FROM inventory "
-            " WHERE item_id = :iid AND warehouse_id = :wid"
+            " WHERE item_id = :iid AND warehouse_id = :wid "
+            "   AND lot_number IS NOT DISTINCT FROM :lot"
         ),
-        {"iid": receipt.item_id, "wid": receipt.warehouse_id},
+        {"iid": receipt.item_id, "wid": receipt.warehouse_id, "lot": receipt.lot_number},
     ).scalar()
     if warehouse_available < qty_to_reverse:
         raise UnreceiveError(
@@ -198,33 +313,11 @@ def record_unreceive(
     bin_decrements: list[dict] = []
     remaining = qty_to_reverse
 
-    orig = db.execute(
-        text(
-            "SELECT inventory_id, "
-            "       GREATEST(0, quantity_on_hand - quantity_allocated) AS avail "
-            "  FROM inventory "
-            " WHERE item_id = :iid AND bin_id = :bid AND warehouse_id = :wid "
-            " FOR UPDATE"
-        ),
-        {
-            "iid": receipt.item_id,
-            "bid": receipt.bin_id,
-            "wid": receipt.warehouse_id,
-        },
-    ).fetchone()
-    if orig is not None and orig.avail > 0:
-        take = min(remaining, int(orig.avail))
-        db.execute(
-            text(
-                "UPDATE inventory "
-                "   SET quantity_on_hand = quantity_on_hand - :d, "
-                "       updated_at = NOW() "
-                " WHERE inventory_id = :id"
-            ),
-            {"d": take, "id": orig.inventory_id},
-        )
+    take = take_from_receipt_bin(db, receipt)
+    if take > 0:
         bin_decrements.append({"bin_id": receipt.bin_id, "quantity": take})
         remaining -= take
+    stock_moved = remaining > 0
 
     if remaining > 0:
         other_invs = db.execute(
@@ -234,6 +327,7 @@ def record_unreceive(
                 "  FROM inventory "
                 " WHERE item_id = :iid AND warehouse_id = :wid "
                 "   AND bin_id <> :origbid "
+                "   AND lot_number IS NOT DISTINCT FROM :lot "
                 "   AND quantity_on_hand - quantity_allocated > 0 "
                 " ORDER BY (quantity_on_hand - quantity_allocated) DESC, bin_id ASC "
                 " FOR UPDATE"
@@ -242,11 +336,19 @@ def record_unreceive(
                 "iid": receipt.item_id,
                 "wid": receipt.warehouse_id,
                 "origbid": receipt.bin_id,
+                "lot": receipt.lot_number,
             },
         ).fetchall()
         for inv in other_invs:
             if remaining <= 0:
                 break
+            # Putaway may have moved stock. Verify each proposed source
+            # bin still belongs to the receipt site before debiting it.
+            if not db.execute(
+                text("SELECT 1 FROM bins WHERE bin_id = :bid AND warehouse_id = :wid FOR SHARE"),
+                {"bid": inv.bin_id, "wid": receipt.warehouse_id},
+            ).first():
+                continue
             take = min(remaining, int(inv.avail))
             if take <= 0:
                 continue
@@ -290,13 +392,12 @@ def record_unreceive(
         {"qty": qty_to_reverse, "plid": receipt.po_line_id},
     )
 
-    # Hard-delete the receipt row -- the audit row + event carry the
-    # forensic record. Soft-delete (status column) would change the
-    # item_receipts contract that mobile cancel_receiving and the
-    # event-emission path both rely on.
-    db.execute(
-        text("DELETE FROM item_receipts WHERE receipt_id = :rid"),
-        {"rid": receipt_id},
+    # item_receipts holds live receipts only: mobile cancel_receiving and the
+    # event-emission path both rely on that. The row itself is kept in
+    # receipt_reversals.
+    archive_receipt(
+        db, receipt_id, source="admin_unreceive", username=username,
+        bin_decrements=bin_decrements, stock_moved=stock_moved, reason=reason,
     )
 
     # PO line + header status recompute. Re-opens any line that dropped
@@ -319,47 +420,13 @@ def record_unreceive(
             "item_id": receipt.item_id,
             "quantity_reversed": qty_to_reverse,
             "bin_decrements": bin_decrements,
+            "stock_moved": stock_moved,
             "reason": reason,
         },
     )
 
     if has_request_context():
-        po = db.execute(
-            text("SELECT external_id FROM purchase_orders WHERE po_id = :pid"),
-            {"pid": receipt.po_id},
-        ).fetchone()
-        item = db.execute(
-            text("SELECT external_id FROM items WHERE item_id = :iid"),
-            {"iid": receipt.item_id},
-        ).fetchone()
-        po_external_id_str = str(po.external_id)
-        emit_event(
-            db,
-            event_type="receipt.cancelled",
-            event_version=1,
-            aggregate_type="item_receipt",
-            aggregate_id=receipt_id,
-            aggregate_external_id=receipt.external_id,
-            warehouse_id=receipt.warehouse_id,
-            source_txn_id=g.source_txn_id,
-            payload={
-                "receipt_external_id": str(receipt.external_id),
-                "po_external_id": po_external_id_str,
-                "lines": [
-                    {
-                        "item_external_id": str(item.external_id),
-                        "quantity_reversed": qty_to_reverse,
-                        "lot_number": receipt.lot_number,
-                        "serial_number": receipt.serial_number,
-                    }
-                ],
-                "cancelled_by_user_external_id": get_user_external_id(db, username),
-                "cancelled_at": (
-                    datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-                ),
-                "reason": reason,
-            },
-        )
+        emit_receipt_cancelled(db, receipt, username, reason)
 
     return {
         "receipt_id": receipt_id,
@@ -367,4 +434,45 @@ def record_unreceive(
         "po_status": new_po_status,
         "quantity_reversed": qty_to_reverse,
         "bin_decrements": bin_decrements,
+        "stock_moved": stock_moved,
     }
+
+
+def emit_receipt_cancelled(db, receipt, username, reason=None):
+    """Publish the reversal in the transaction that archived the receipt."""
+    po = db.execute(
+        text("SELECT external_id FROM purchase_orders WHERE po_id = :pid"),
+        {"pid": receipt.po_id},
+    ).fetchone()
+    item = db.execute(
+        text("SELECT external_id FROM items WHERE item_id = :iid"),
+        {"iid": receipt.item_id},
+    ).fetchone()
+    po_external_id_str = str(po.external_id)
+    emit_event(
+        db,
+        event_type="receipt.cancelled",
+        event_version=1,
+        aggregate_type="item_receipt",
+        aggregate_id=receipt.receipt_id,
+        aggregate_external_id=receipt.external_id,
+        warehouse_id=receipt.warehouse_id,
+        source_txn_id=g.source_txn_id,
+        payload={
+            "receipt_external_id": str(receipt.external_id),
+            "po_external_id": po_external_id_str,
+            "lines": [
+                {
+                    "item_external_id": str(item.external_id),
+                    "quantity_reversed": receipt.quantity_received,
+                    "lot_number": receipt.lot_number,
+                    "serial_number": receipt.serial_number,
+                }
+            ],
+            "cancelled_by_user_external_id": get_user_external_id(db, username),
+            "cancelled_at": (
+                datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            ),
+            "reason": reason,
+        },
+    )

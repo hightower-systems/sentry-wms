@@ -79,7 +79,6 @@ def _build_events_query(
     clauses = [
         "event_id > :after",
         "visible_at IS NOT NULL",
-        "visible_at <= NOW() - INTERVAL '2 seconds'",
         "warehouse_id = ANY(:allowed_warehouses)",
         "event_type = ANY(:allowed_event_types)",
     ]
@@ -101,15 +100,22 @@ def _build_events_query(
     if subscription_event_types:
         clauses.append("event_type = ANY(:sub_event_types)")
         params["sub_event_types"] = subscription_event_types
-    sql = (
-        "SELECT event_id, event_type, event_version, event_timestamp, "
-        "       aggregate_type, aggregate_external_id, warehouse_id, "
-        "       source_txn_id, payload "
-        "  FROM integration_events "
-        " WHERE " + " AND ".join(clauses) + " "
-        " ORDER BY event_id ASC "
-        " LIMIT :limit"
-    )
+    # A repeatable-read writer can miss a newer timestamp after a clock
+    # correction. Return only the ready prefix of this scoped page.
+    sql = f"""
+        SELECT event_id, event_type, event_version, event_timestamp,
+               aggregate_type, aggregate_external_id, warehouse_id,
+               source_txn_id, payload
+          FROM (
+              SELECT *, MAX(visible_at) OVER (ORDER BY event_id) AS ready_at
+                FROM integration_events
+               WHERE {" AND ".join(clauses)}
+               ORDER BY event_id
+               LIMIT :limit
+          ) page
+         WHERE ready_at <= NOW() - INTERVAL '2 seconds'
+         ORDER BY event_id
+    """
     return sql, params
 
 

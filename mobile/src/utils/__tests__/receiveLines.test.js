@@ -7,7 +7,7 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { orderReceiveLines, paginate } from '../receiveLines';
+import { receiveCandidates, orderReceiveLines, paginate } from '../receiveLines';
 
 const line = (item_id, quantity_ordered, quantity_received) => ({
   item_id,
@@ -58,6 +58,26 @@ describe('orderReceiveLines', () => {
   it('counts an over-receipt as done', () => {
     const [row] = orderReceiveLines([line(1, 2, 5)], {});
     expect(row.done).toBe(true);
+  });
+});
+
+describe('one SKU on several PO lines', () => {
+  const twin = (po_line_id, quantity_ordered, quantity_received) => ({
+    item_id: 7, sku: 'A', upc: '012', po_line_id, quantity_ordered, quantity_received,
+  });
+
+  it('keeps ambiguous choices and excludes lines filled by pending scans', () => {
+    const lines = [twin(1, 2, 1), twin(2, 1, 0)];
+    const choices = (pending) => receiveCandidates(lines, '012', (k) => pending[k] || 0);
+    expect(choices({})).toEqual(lines);
+    expect(choices({ 1: 1 })).toEqual([lines[1]]);
+    expect(choices({ 1: 1, 2: 1 })).toEqual(lines);
+    expect(receiveCandidates(lines, 'missing')).toEqual([]);
+  });
+
+  it('shows pending units on the line they were aimed at', () => {
+    const rows = orderReceiveLines([twin(1, 5, 0), twin(2, 5, 0)], { 2: 3 });
+    expect(rows.map((r) => r.received)).toEqual([0, 3]);
   });
 });
 

@@ -1,15 +1,17 @@
 import { useRef, useState, useCallback, useEffect } from 'react';
 
+import { lineKey } from '../utils/receiveLines';
+
 /**
- * Collapse buffered scans into one receive line per (item_id, bin_id), with
- * quantity = number of scans. First-seen (item_id, bin_id) order is kept.
+ * Collapse buffered scans into one receive line per (PO line, bin_id), with
+ * quantity = number of scans. First-seen order is kept.
  * Exported for unit testing.
  */
 export function aggregateReceiveBatch(entries) {
   const byKey = new Map();
   for (const { payload } of entries) {
-    const k = `${payload.item_id}:${payload.bin_id}`;
-    const cur = byKey.get(k) || { item_id: payload.item_id, bin_id: payload.bin_id, quantity: 0 };
+    const k = `${lineKey(payload)}:${payload.bin_id}`;
+    const cur = byKey.get(k) || { ...payload, quantity: 0 };
     cur.quantity += 1;
     byKey.set(k, cur);
   }
@@ -30,7 +32,9 @@ export function aggregateReceiveBatch(entries) {
  *   rapid same-tick scans project correctly before React re-renders).
  * - onConfirm(items, resp): a batch committed server-side (reconcile up).
  * - onError(items, err): a batch failed; `pending` is rolled back -- the
- *   caller should surface it and refetch server truth.
+ *   caller should surface it and refetch server truth. submit() must reject
+ *   only when the batch is known not to be saved. While the outcome is
+ *   unknown it stays pending, which holds later scans and drain().
  * - drain(): flush everything and resolve once the buffer is empty and no
  *   batch is in flight. Call before leaving a PO so nothing is lost.
  * - reset(): drop buffered/pending state (e.g. switching POs after a drain).

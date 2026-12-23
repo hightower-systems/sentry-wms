@@ -644,11 +644,9 @@ export default function Tokens() {
           }
         >
           <p style={{ fontSize: 13, fontWeight: 600 }}>
-            Revoke {confirmRevoke.token_name}? The token stops authenticating
-            within seconds across every API worker (Redis pubsub eviction);
-            the 60-second cache TTL is the backstop if the pubsub channel
-            is unavailable. The row remains in the list with status=revoked;
-            delete it separately when you want it removed.
+            Revoke {confirmRevoke.token_name}? Once saved, new authentication
+            checks will reject this token. Requests already authorized may
+            finish. The token stays listed as revoked until you delete it.
           </p>
         </Modal>
       )}

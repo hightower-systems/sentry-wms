@@ -7,7 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from constants import (
-    BATCH_OPEN, BATCH_IN_PROGRESS,
+    BATCH_OPEN, BATCH_IN_PROGRESS, BATCH_COMPLETED,
     TASK_PICKED, TASK_SHORT,
 )
 from middleware.auth_middleware import require_auth, check_warehouse_access
@@ -248,13 +248,14 @@ def next_task(batch_id):
 def confirm(validated):
     # Warehouse access check via pick task's batch
     task_wh = g.db.execute(
-        text("SELECT pb.warehouse_id FROM pick_tasks pt JOIN pick_batches pb ON pb.batch_id = pt.batch_id WHERE pt.pick_task_id = :tid"),
+        text("SELECT pb.warehouse_id FROM pick_tasks pt JOIN pick_batches pb ON pb.batch_id = pt.batch_id WHERE pt.pick_task_id = :tid FOR UPDATE OF pb"),
         {"tid": validated.pick_task_id},
     ).fetchone()
-    if task_wh:
-        ok, denied = check_warehouse_access(task_wh.warehouse_id)
-        if not ok:
-            return denied
+    if not task_wh:
+        return jsonify({"error": "Pick task not found"}), 400
+    ok, denied = check_warehouse_access(task_wh.warehouse_id)
+    if not ok:
+        return denied
 
     try:
         result = confirm_pick(
@@ -279,13 +280,14 @@ def confirm(validated):
 @with_db
 def short(validated):
     task_wh = g.db.execute(
-        text("SELECT pb.warehouse_id FROM pick_tasks pt JOIN pick_batches pb ON pb.batch_id = pt.batch_id WHERE pt.pick_task_id = :tid"),
+        text("SELECT pb.warehouse_id FROM pick_tasks pt JOIN pick_batches pb ON pb.batch_id = pt.batch_id WHERE pt.pick_task_id = :tid FOR UPDATE OF pb"),
         {"tid": validated.pick_task_id},
     ).fetchone()
-    if task_wh:
-        ok, denied = check_warehouse_access(task_wh.warehouse_id)
-        if not ok:
-            return denied
+    if not task_wh:
+        return jsonify({"error": "Pick task not found"}), 400
+    ok, denied = check_warehouse_access(task_wh.warehouse_id)
+    if not ok:
+        return denied
 
     try:
         result = short_pick(
@@ -306,7 +308,7 @@ def short(validated):
 @with_db
 def complete(validated):
     batch_wh = g.db.execute(
-        text("SELECT warehouse_id FROM pick_batches WHERE batch_id = :bid"),
+        text("SELECT warehouse_id FROM pick_batches WHERE batch_id = :bid FOR UPDATE"),
         {"bid": validated.batch_id},
     ).fetchone()
     if batch_wh:
@@ -331,17 +333,11 @@ def complete(validated):
 @validate_body(CancelBatchRequest)
 @with_db
 def cancel_batch(validated):
-    """Cancel a batch and unwind every effect (PENDING reservations,
-    PICKED moves, SHORT residue). Operator semantic: cancel = wipe
-    progress so the SO is indistinguishable from "never started
-    picking" -- no Resume affordance, no half-stored state. Items the
-    picker physically pulled are restored to their source bin in the
-    WMS; the operator is responsible for the corresponding physical
-    return. See services.picking_service.full_revert_batch for the
-    per-task effects."""
+    """Release an active batch once. Operators return picked units to the
+    source bin. Disputed units stay on hold for a physical count."""
     batch_id = validated.batch_id
     batch = g.db.execute(
-        text("SELECT batch_id, status, warehouse_id FROM pick_batches WHERE batch_id = :bid"),
+        text("SELECT batch_id, status, warehouse_id FROM pick_batches WHERE batch_id = :bid FOR UPDATE"),
         {"bid": batch_id},
     ).fetchone()
     if not batch:
@@ -350,11 +346,14 @@ def cancel_batch(validated):
     ok, denied = check_warehouse_access(batch.warehouse_id)
     if not ok:
         return denied
+    if batch.status == BATCH_COMPLETED:
+        return jsonify({"error": "A completed batch cannot be cancelled", "released_tasks": 0}), 409
 
-    result = full_revert_batch(
-        g.db, batch_id=batch_id,
-        username=g.current_user["username"],
-    )
+    try:
+        result = full_revert_batch(g.db, batch_id=batch_id, username=g.current_user["username"])
+    except ValueError as exc:
+        g.db.rollback()
+        return jsonify({"error": str(exc)}), 409
     g.db.commit()
     return jsonify({
         "message": "Batch cancelled",

@@ -23,6 +23,14 @@ from services.inventory_service import (
     release_satisfiable_backorders,
     RELEASE_SOURCE_RECEIPT,
 )
+from services.receiving_service import (
+    ReceiveKeyConflict,
+    archive_receipt,
+    emit_receipt_cancelled,
+    claim_receive_command,
+    store_receive_result,
+    take_from_receipt_bin,
+)
 from services.webhook_dispatcher.backorder_notifier import (
     dispatch_backorder_notification,
 )
@@ -138,6 +146,21 @@ def receive_items(validated):
     if not po:
         return jsonify({"error": "Purchase order not found"}), 404
 
+    # Answer a repeat before looking at PO status: the first attempt may have
+    # completed the PO.
+    if validated.idempotency_key:
+        try:
+            prior = claim_receive_command(
+                g.db, command=validated, username=g.current_user["username"],
+            )
+        except ReceiveKeyConflict:
+            return jsonify({
+                "error": "This receipt was already submitted with different details",
+                "kind": "idempotency_conflict",
+            }), 409
+        if prior is not None:
+            return jsonify({**prior, "replayed": True})
+
     if po.status not in (PO_OPEN, PO_PARTIAL):
         return jsonify({"error": f"Purchase order status is {po.status}, cannot receive"}), 400
 
@@ -210,33 +233,44 @@ def receive_items(validated):
         # the remaining-quantity check. The second waits until the
         # first commits (seeing updated quantity_received) or rolls
         # back (seeing the original).
-        po_line = g.db.execute(
+        po_lines = g.db.execute(
             text(
                 """
                 SELECT po_line_id, line_number, quantity_ordered, quantity_received
                 FROM purchase_order_lines
                 WHERE po_id = :po_id AND item_id = :item_id
-                LIMIT 1
+                  AND (CAST(:po_line_id AS int) IS NULL OR po_line_id = :po_line_id)
+                ORDER BY po_line_id
                 FOR UPDATE
                 """
             ),
-            {"po_id": po_id, "item_id": item_id},
-        ).fetchone()
+            {"po_id": po_id, "item_id": item_id, "po_line_id": item_entry.po_line_id},
+        ).fetchall()
 
-        if not po_line:
-            return jsonify({"error": f"Item {item_id} is not on PO {po_id}"}), 400
+        if not po_lines:
+            line = f" line {item_entry.po_line_id}" if item_entry.po_line_id else ""
+            return jsonify({"error": f"Item {item_id} is not on PO {po_id}{line}"}), 400
+        if len(po_lines) > 1:
+            return jsonify({
+                "error": f"Item {item_id} is on more than one line of PO {po_id}. "
+                         f"Send po_line_id to choose one.",
+                "kind": "ambiguous_line",
+                "po_line_ids": [l.po_line_id for l in po_lines],
+            }), 400
+        po_line = po_lines[0]
 
         # Check for over-receipt
         remaining = po_line.quantity_ordered - po_line.quantity_received
         if quantity > remaining:
+            # Same reading as Settings and the handheld: off unless explicitly enabled.
             over_receipt_row = g.db.execute(
-                text("SELECT value FROM app_settings WHERE key = 'allow_over_receipt'")
+                text("SELECT value FROM app_settings WHERE key = 'allow_over_receiving'")
             ).fetchone()
             if not over_receipt_row or over_receipt_row.value != "true":
                 return jsonify({
                     "error": f"Over-receipt not allowed on line {po_line.line_number}: "
                              f"requested {quantity} but only {remaining} remaining. "
-                             f"Enable 'allow_over_receipt' in Settings to permit this."
+                             f"Enable 'allow_over_receiving' in Settings to permit this."
                 }), 400
             warnings.append(
                 f"Over-receipt on line {po_line.line_number}: received {quantity} but only {remaining} remaining"
@@ -417,6 +451,15 @@ def receive_items(validated):
         )
         po_status = PO_PARTIAL
 
+    result = {
+        "message": "Receipt submitted successfully",
+        "receipt_ids": receipt_ids,
+        "po_status": po_status,
+        "warnings": warnings,
+    }
+    if validated.idempotency_key:
+        store_receive_result(g.db, validated.idempotency_key, result)
+
     g.db.commit()
 
     # Drain backorder.fulfillable notifications collected by
@@ -429,12 +472,7 @@ def receive_items(validated):
             warehouse_id=wid,
         )
 
-    return jsonify({
-        "message": "Receipt submitted successfully",
-        "receipt_ids": receipt_ids,
-        "po_status": po_status,
-        "warnings": warnings,
-    })
+    return jsonify(result)
 
 
 @receiving_bp.route("/cancel", methods=["POST"])
@@ -444,21 +482,29 @@ def receive_items(validated):
 def cancel_receiving(validated):
     """Undo all receipts from a session by receipt_ids.
 
-    Reverses inventory additions, PO line quantities, and deletes receipt records.
-    Used when user cancels a receiving session.
+    Reverses inventory additions and PO line quantities, and moves the receipt
+    rows to receipt_reversals. Used when user cancels a receiving session.
+
+    All or nothing. When a receipt's units are no longer free in the bin they
+    were received into, nothing is reversed and the response names those
+    receipts. Admin unreceive can take the units from another bin.
     """
     receipt_ids = validated.receipt_ids
     if not receipt_ids:
         return jsonify({"message": "Nothing to cancel"}), 200
 
     username = g.current_user["username"]
-    reversed_count = 0
 
-    # Collect PO IDs before deleting receipts
-    po_ids = set()
-    po_ids.add(validated.po_id)
-
+    # Authorize the parent independently of the caller's receipt list. Keep
+    # its site stable until the line updates and header change commit.
     scope_clause, scope_params = warehouse_scope_clause("warehouse_id")
+    po = g.db.execute(
+        text(f"SELECT po_id, warehouse_id FROM purchase_orders "
+             f"WHERE po_id = :pid {scope_clause} FOR UPDATE"),
+        {"pid": validated.po_id, **scope_params},
+    ).fetchone()
+    if not po:
+        return jsonify({"error": "Purchase order not found"}), 404
 
     # Pre-flight cross-PO guard. The mobile receive screen accumulates
     # receipt_ids across every PO loaded in a session (sessionReceiptIds
@@ -492,40 +538,36 @@ def cancel_receiving(validated):
             "mismatched_receipt_ids": [r.receipt_id for r in mismatched],
         }), 400
 
-    # V-025: derive audit warehouse_id from the receipt rows themselves,
-    # never from the attacker-controlled request body. Track per-
-    # warehouse reversals so each audit row has a trustworthy
-    # warehouse_id + reversed-receipt list.
-    reversed_by_warehouse: dict[int, list[int]] = {}
+    reversed_ids = []
+    moved = []
     for rid in receipt_ids:
-        # V-026: scoped SELECT means a receipt in another warehouse is
-        # indistinguishable from a receipt that doesn't exist (both
-        # silently skipped, not 403).
+        # A PO reversal must own both the receipt and its line. Skip
+        # unrelated, already-reversed and non-PO receipts without disclosure.
         receipt = g.db.execute(
-            text(
-                f"""
-                SELECT receipt_id, po_id, po_line_id, item_id, quantity_received,
-                       bin_id, warehouse_id
-                FROM item_receipts
-                WHERE receipt_id = :rid {scope_clause}
-                """
-            ),
-            {"rid": rid, **scope_params},
+            text("""
+                SELECT r.po_line_id, r.item_id, r.quantity_received, r.bin_id,
+                       r.warehouse_id, r.lot_number, r.serial_number,
+                       r.receipt_id, r.external_id, r.po_id
+                FROM item_receipts r
+                JOIN purchase_order_lines l ON l.po_line_id = r.po_line_id
+                    AND l.po_id = r.po_id AND l.item_id = r.item_id
+                WHERE r.receipt_id = :rid AND r.po_id = :pid AND r.warehouse_id = :wid
+                FOR UPDATE OF r, l
+            """),
+            {"rid": rid, "pid": po.po_id, "wid": po.warehouse_id},
         ).fetchone()
         if not receipt:
             continue
 
-        po_ids.add(receipt.po_id)
-        reversed_by_warehouse.setdefault(receipt.warehouse_id, []).append(rid)
-
         # 1. Reverse inventory
-        g.db.execute(
-            text("""
-                UPDATE inventory SET quantity_on_hand = GREATEST(0, quantity_on_hand - :qty)
-                WHERE item_id = :iid AND bin_id = :bid AND warehouse_id = :wid
-            """),
-            {"qty": receipt.quantity_received, "iid": receipt.item_id, "bid": receipt.bin_id, "wid": receipt.warehouse_id},
-        )
+        taken = take_from_receipt_bin(g.db, receipt)
+        if taken < receipt.quantity_received:
+            moved.append({
+                "receipt_id": rid, "item_id": receipt.item_id, "bin_id": receipt.bin_id,
+                "quantity": receipt.quantity_received, "available": taken,
+            })
+            continue
+        reversed_ids.append(rid)
 
         # 2. Reverse PO line quantity
         g.db.execute(
@@ -541,12 +583,32 @@ def cancel_receiving(validated):
              "pol_pending": POL_PENDING, "pol_received": POL_RECEIVED, "pol_partial": POL_PARTIAL},
         )
 
-        # 3. Delete receipt record
-        g.db.execute(text("DELETE FROM item_receipts WHERE receipt_id = :rid"), {"rid": rid})
+        # 3. Keep the receipt as evidence
+        archive_receipt(
+            g.db, rid, source="mobile_cancel", username=username,
+            bin_decrements=[{"bin_id": receipt.bin_id, "quantity": taken}],
+        )
 
-        reversed_count += 1
+        emit_receipt_cancelled(g.db, receipt, username)
 
-    for pid in po_ids:
+    if moved:
+        return jsonify({
+            "error": "Some received stock has moved or is reserved. Nothing was cancelled. "
+                     "Reverse these receipts from Receiving in the admin.",
+            "kind": "stock_moved",
+            "receipts": moved,
+        }), 409
+
+    # A repeat after a lost response learns which receipts an earlier call took.
+    already = [r.receipt_id for r in g.db.execute(
+        text("SELECT receipt_id FROM receipt_reversals"
+             " WHERE po_id = :pid AND receipt_id = ANY(:rids) AND receipt_id != ALL(:done)"
+             " ORDER BY receipt_id"),
+        {"pid": po.po_id, "rids": receipt_ids, "done": reversed_ids},
+    )]
+
+    if reversed_ids:
+        pid = po.po_id
         all_lines = g.db.execute(
             text("SELECT quantity_received, quantity_ordered FROM purchase_order_lines WHERE po_id = :pid"),
             {"pid": pid},
@@ -562,19 +624,17 @@ def cancel_receiving(validated):
             {"status": new_status, "pid": pid},
         )
 
-    # V-025: one audit row per warehouse involved, each with the
-    # authoritative warehouse_id from the receipt rows rather than the
-    # request body. Never fall back to validated.warehouse_id.
-    for wh_id, rids in reversed_by_warehouse.items():
         write_audit_log(
             g.db,
             action_type=ACTION_RECEIVE_CANCEL,
             entity_type="PO",
-            entity_id=validated.po_id or 0,
+            entity_id=po.po_id,
             user_id=username,
-            warehouse_id=wh_id,
-            details={"reversed_receipts": len(rids), "receipt_ids": rids},
+            warehouse_id=po.warehouse_id,
+            details={"reversed_receipts": len(reversed_ids), "receipt_ids": reversed_ids},
         )
 
     g.db.commit()
-    return jsonify({"message": f"Cancelled {reversed_count} receipt(s)", "reversed": reversed_count})
+    reversed_count = len(reversed_ids)
+    return jsonify({"message": f"Cancelled {reversed_count} receipt(s)", "reversed": reversed_count,
+                    "already_reversed": already})

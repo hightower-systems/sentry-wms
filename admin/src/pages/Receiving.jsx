@@ -4,6 +4,9 @@ import DataTable from '../components/DataTable.jsx';
 import PageHeader from '../components/PageHeader.jsx';
 import StatusTag from '../components/StatusTag.jsx';
 import Modal from '../components/Modal.jsx';
+import {
+  UNANSWERED, forgetUnanswered, loadUnanswered, newKey, saveUnanswered, wasRefused,
+} from '../utils/receiveDraft.js';
 
 // /api/receiving/receive only accepts OPEN or PARTIAL POs. Mirror
 // that constraint in the UI so the operator never sees a 400 from
@@ -19,7 +22,8 @@ export default function Receiving() {
   // is opened. Receive form's bin dropdown reads from here.
   const [warehouseBins, setWarehouseBins] = useState([]);
   const [defaultBinId, setDefaultBinId] = useState(null);
-  // Per-line draft state: { [po_line_id]: { qty, bin_id, error, saving } }
+  // Per-line draft state: { [po_line_id]: { qty, bin_id, error, saving, key } }
+  // key is set while a receive is unanswered and locks the line's inputs.
   const [lineDrafts, setLineDrafts] = useState({});
   // Receipt history (the item_receipts rows for the PO) and the
   // per-line expand state. Each line shows a "Receipts (N)" toggle;
@@ -93,7 +97,7 @@ export default function Receiving() {
         setDefaultBinId(null);
       }
     }
-    setLineDrafts({});
+    setLineDrafts(loadUnanswered(data.lines || []));
     await loadReceipts(id);
   }
 
@@ -192,12 +196,27 @@ export default function Receiving() {
       updateDraft(line.po_line_id, { error: 'Pick a bin' });
       return;
     }
-    updateDraft(line.po_line_id, { saving: true, error: '' });
-    const res = await api.post('/receiving/receive', {
-      po_id: detail.purchase_order.po_id,
-      items: [{ item_id: line.item_id, quantity: qty, bin_id: binId }],
-    });
+    const isRetry = !!draft.key;
+    const key = draft.key || newKey();
+    try {
+      saveUnanswered(line.po_line_id, { key, qty, bin_id: binId });
+    } catch {
+      updateDraft(line.po_line_id, { error: 'This browser cannot save the receipt. Nothing was sent.' });
+      return;
+    }
+    updateDraft(line.po_line_id, { saving: true, error: '', key, bin_id: binId });
+    let res = null;
+    let data = null;
+    try {
+      res = await api.post('/receiving/receive', {
+        po_id: detail.purchase_order.po_id,
+        items: [{ item_id: line.item_id, po_line_id: line.po_line_id, quantity: qty, bin_id: binId }],
+        idempotency_key: key,
+      });
+      if (!res?.ok) data = await res?.json();
+    } catch { /* no usable answer */ }
     if (res?.ok) {
+      forgetUnanswered(line.po_line_id);
       // Clear this line's draft and pull the updated PO so the
       // received counter + status reflect the change.
       setLineDrafts((d) => {
@@ -207,12 +226,11 @@ export default function Receiving() {
       });
       await refreshDetail();
       loadPOs();
+    } else if (wasRefused(res, data, isRetry)) {
+      forgetUnanswered(line.po_line_id);
+      updateDraft(line.po_line_id, { saving: false, key: undefined, error: data.error });
     } else {
-      const data = await res?.json();
-      updateDraft(line.po_line_id, {
-        saving: false,
-        error: data?.error || 'Failed to receive',
-      });
+      updateDraft(line.po_line_id, { saving: false, error: UNANSWERED });
     }
   }
 
@@ -225,6 +243,9 @@ export default function Receiving() {
 
   const po = detail?.purchase_order;
   const canReceive = po && RECEIVABLE_PO_STATUSES.has(po.status);
+
+  // A lost response can leave a completed PO with one saved retry.
+  const showReceiptControls = canReceive || Object.values(lineDrafts).some((d) => d.key);
 
   return (
     <div>
@@ -265,8 +286,7 @@ export default function Receiving() {
                 fontSize: 12, color: 'var(--text-secondary)',
                 marginBottom: 8, fontStyle: 'italic',
               }}>
-                PO status is {po?.status}; receiving is disabled until the
-                PO is OPEN or PARTIAL.
+                PO status is {po?.status}. New receipts are disabled. You can still retry a saved receipt.
               </p>
             )}
             {(detail.lines || []).length > 0 ? (
@@ -280,7 +300,7 @@ export default function Receiving() {
                     <th style={{ textAlign: 'right' }}>Ordered</th>
                     <th style={{ textAlign: 'right' }}>Received</th>
                     <th style={{ textAlign: 'right' }}>Remaining</th>
-                    {canReceive && (
+                    {showReceiptControls && (
                       <>
                         <th style={{ width: 90, textAlign: 'right' }}>Qty</th>
                         <th style={{ width: 220 }}>Bin</th>
@@ -333,7 +353,7 @@ export default function Receiving() {
                             color: remaining > 0 ? 'var(--copper)' : 'var(--text-secondary)',
                             fontWeight: remaining > 0 ? 600 : 400,
                           }}>{remaining}</td>
-                          {canReceive && (
+                          {showReceiptControls && (
                             <>
                               <td style={{ textAlign: 'right' }}>
                                 <input
@@ -341,7 +361,7 @@ export default function Receiving() {
                                   className="form-input mono"
                                   style={{ width: 76, textAlign: 'right', padding: '4px 8px' }}
                                   value={draft.qty ?? ''}
-                                  disabled={!lineReceivable || draft.saving}
+                                  disabled={!lineReceivable || draft.saving || !!draft.key}
                                   placeholder={lineReceivable ? '0' : ''}
                                   onChange={(e) => updateDraft(l.po_line_id, { qty: e.target.value })}
                                 />
@@ -351,7 +371,7 @@ export default function Receiving() {
                                   className="form-select"
                                   style={{ padding: '4px 8px' }}
                                   value={draft.bin_id ?? defaultBinId ?? ''}
-                                  disabled={!lineReceivable || draft.saving}
+                                  disabled={!lineReceivable || draft.saving || !!draft.key}
                                   onChange={(e) => updateDraft(l.po_line_id, { bin_id: e.target.value })}
                                 >
                                   {warehouseBins.map((b) => (
@@ -364,10 +384,10 @@ export default function Receiving() {
                               <td style={{ textAlign: 'right' }}>
                                 <button
                                   className="btn btn-sm btn-primary"
-                                  disabled={!lineReceivable || draft.saving}
+                                  disabled={draft.saving || (!lineReceivable && !draft.key)}
                                   onClick={() => receiveLine(l)}
                                 >
-                                  {draft.saving ? 'Receiving...' : 'Receive'}
+                                  {draft.saving ? 'Receiving...' : draft.key ? 'Retry' : 'Receive'}
                                 </button>
                               </td>
                             </>
@@ -380,7 +400,7 @@ export default function Receiving() {
                         {isExpanded && lineReceipts.map((r) => (
                           <tr key={`receipt-${r.receipt_id}`} style={{ background: 'var(--surface)' }}>
                             <td colSpan={3}></td>
-                            <td colSpan={canReceive ? 6 : 3} style={{ fontSize: 12 }}>
+                            <td colSpan={showReceiptControls ? 6 : 3} style={{ fontSize: 12 }}>
                               <span className="mono" style={{ color: 'var(--text-secondary)' }}>
                                 {r.received_at ? new Date(r.received_at).toLocaleString() : '-'}
                               </span>
@@ -407,7 +427,7 @@ export default function Receiving() {
                   })}
                   {Object.entries(lineDrafts).filter(([, d]) => d.error).map(([lineId, d]) => (
                     <tr key={`err-${lineId}`}>
-                      <td colSpan={canReceive ? 10 : 7}>
+                      <td colSpan={showReceiptControls ? 10 : 7}>
                         <div className="form-error" style={{ fontSize: 12, padding: '4px 0' }}>
                           Line {lineId}: {d.error}
                         </div>

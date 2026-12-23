@@ -262,9 +262,9 @@ class TestSubmitCycleCount:
         )
         assert resp.status_code == 400
 
-    def test_submit_dedupes_duplicate_unexpected_in_payload(self, client, auth_headers):
+    def test_submit_rejects_duplicate_unexpected_in_payload(self, client, auth_headers):
         # The proven prod bug: the same unexpected item arrives twice in one
-        # submit. It must yield exactly one line and one pending adjustment,
+        # submit. Reject the whole request before it can produce adjustments,
         # not two (two would double-count inventory on approval).
         count_id, lines = self._create_count_for_bin(client, auth_headers, bin_id=3)
         snapshot_ids = tuple(l["item_id"] for l in lines) or (0,)
@@ -283,18 +283,43 @@ class TestSubmitCycleCount:
             json={"count_id": count_id, "lines": submit_lines},
             headers=auth_headers,
         )
-        assert resp.status_code == 200
+        assert resp.status_code == 400
 
         line_n = _query_val(
             "SELECT COUNT(*) FROM cycle_count_lines WHERE count_id = %s AND item_id = %s",
             (count_id, unexpected_item),
         )
-        assert line_n == 1
+        assert line_n == 0
         adj_n = _query_val(
             "SELECT COUNT(*) FROM inventory_adjustments WHERE cycle_count_id = %s AND item_id = %s",
             (count_id, unexpected_item),
         )
-        assert adj_n == 1
+        assert adj_n == 0
+
+    def test_zero_is_explicit_and_omitted_is_unscanned(self, client, auth_headers):
+        cid, lines = self._create_count_for_bin(client, auth_headers)
+        line = {"count_line_id": lines[0]["count_line_id"], "counted_quantity": 0}
+        url = "/api/inventory/cycle-count/submit"
+        duplicate = client.post(url, headers=auth_headers, json={"count_id": cid, "lines": [line, line]})
+        assert duplicate.status_code == 400
+        result = client.post(url, headers=auth_headers, json={"count_id": cid, "lines": [line]})
+        assert result.status_code == 200
+        assert _query_val("SELECT counted_quantity FROM cycle_count_lines WHERE count_line_id=%s",
+                          (lines[1]["count_line_id"],)) is None
+        assert _query_one("SELECT item_id, quantity_change FROM inventory_adjustments WHERE cycle_count_id=%s",
+                          (cid,)) == (lines[0]["item_id"], -lines[0]["expected_quantity"])
+        assert _query_val("SELECT count(*) FROM inventory_adjustments WHERE cycle_count_id=%s", (cid,)) == 1
+
+    def test_movement_during_count_requires_recount(self, client, auth_headers):
+        cid, lines = self._create_count_for_bin(client, auth_headers)
+        with get_raw_connection().cursor() as cur:
+            cur.execute("UPDATE inventory SET quantity_on_hand=quantity_on_hand+3 WHERE bin_id=3 AND item_id=%s",
+                        (lines[0]["item_id"],))
+        line = {"count_line_id": lines[0]["count_line_id"], "counted_quantity": 0}
+        result = client.post("/api/inventory/cycle-count/submit", headers=auth_headers,
+                             json={"count_id": cid, "lines": [line]})
+        assert result.status_code == 409
+        assert _query_val("SELECT count(*) FROM inventory_adjustments WHERE cycle_count_id=%s", (cid,)) == 0
 
     def test_resubmit_does_not_duplicate_unexpected_lines(self, client, auth_headers):
         # A double-submit (e.g. a double-tapped button) must not duplicate the
@@ -404,6 +429,16 @@ class TestAdjustmentSelfApproval:
         )
         adj = submit_resp.get_json()["summary"]["adjustments"][0]
         return adj["adjustment_id"]
+
+    def test_legacy_observation_requires_recount(self, client, auth_headers):
+        aid = self._create_variance(client, auth_headers)
+        with get_raw_connection().cursor() as cur:
+            cur.execute("UPDATE cycle_counts SET snapshot_checked=false WHERE count_id="
+                        "(SELECT cycle_count_id FROM inventory_adjustments WHERE adjustment_id=%s)", (aid,))
+        res = client.post("/api/admin/adjustments/review", headers=auth_headers,
+                          json={"decisions": [{"adjustment_id": aid, "action": "approve"}]})
+        assert res.get_json()["held_for_recount"][0]["adjustment_id"] == aid
+        assert _query_val("SELECT status FROM inventory_adjustments WHERE adjustment_id=%s", (aid,)) == "PENDING"
 
     def test_self_approval_allowed_when_setting_off(self, client, auth_headers):
         """Default (setting absent/false): same user can approve their own count."""

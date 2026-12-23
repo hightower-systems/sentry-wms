@@ -90,12 +90,31 @@ def main() -> int:
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        sys.stdout.write(proc.stdout[-4000:])
-        sys.stderr.write(proc.stderr[-4000:])
         print("::error::npm audit did not return parseable JSON")
         return 1
 
+    # npm can return a JSON error document when the registry is down.
+    # Only a complete v2 audit report may be evaluated as a clean scan.
+    metadata = data.get("metadata") if isinstance(data, dict) else None
+    counts = metadata.get("vulnerabilities") if isinstance(metadata, dict) else None
+    if (
+        proc.returncode not in (0, 1)
+        or not isinstance(counts, dict)
+        or data.get("error")
+        or data.get("auditReportVersion") != 2
+        or not isinstance(data.get("vulnerabilities"), dict)
+        or any(type(counts.get(k)) is not int or counts[k] < 0
+               for k in ("high", "critical", "total"))
+        or counts["total"] != len(data["vulnerabilities"])
+    ):
+        print("::error::npm audit failed or returned an incomplete report")
+        return 1
+
     blocking, accepted, stale = evaluate(data, allow)
+
+    if (counts["high"] or counts["critical"]) and not (blocking or accepted):
+        print("::error::npm audit reported high/critical findings without advisory details")
+        return 1
 
     for ident, e in sorted(accepted.items()):
         print(

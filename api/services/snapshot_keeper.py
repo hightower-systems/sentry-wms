@@ -9,7 +9,7 @@ Responsibilities:
    (NOTIFY is not durable across a disconnect).
 2. For each pending scan (up to ``pool_size=4`` concurrent): open a
    REPEATABLE READ transaction, capture
-   ``snapshot_event_id = MAX(event_id) WHERE visible_at <= NOW() - 2s``,
+   ``snapshot_event_id = MAX(event_id)`` as seen by that transaction,
    export a ``pg_snapshot_id`` via ``pg_export_snapshot()``, write
    both back to the row, and flip ``status='active'``.
 3. Hold the exporting transaction idle so the API can import the
@@ -201,11 +201,13 @@ class SnapshotKeeper:
         cur = held.cursor()
         try:
             cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            # No two-second filter here: ids are published in commit order
+            # (migration 086), so the newest one this snapshot sees splits
+            # the stream into what its rows include and what they do not.
             cur.execute(
                 "SELECT COALESCE(MAX(event_id), 0) "
                 "  FROM integration_events "
-                " WHERE visible_at IS NOT NULL "
-                "   AND visible_at <= NOW() - INTERVAL '2 seconds'"
+                " WHERE visible_at IS NOT NULL"
             )
             snapshot_event_id = cur.fetchone()[0]
             cur.execute("SELECT pg_export_snapshot()")

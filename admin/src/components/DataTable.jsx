@@ -1,10 +1,4 @@
-function sanitizeCsvValue(val) {
-  if (typeof val !== 'string') return val ?? '';
-  const escaped = `"${val.replace(/"/g, '""')}"`;
-  if (/^[=+\-@\t\r]/.test(val)) return `"'${val.replace(/"/g, '""')}"`;
-  return escaped;
-}
-
+import { csvCell, csvRow } from '../utils/csv.js';
 // Columns that use `render` to display a React element (e.g. <StatusTag>)
 // would otherwise serialize to "[object Object]" in the CSV. Prefer an
 // explicit `csvValue(row)` when provided; otherwise fall back to the raw
@@ -101,9 +95,9 @@ export default function DataTable({
     if (!data || data.length === 0) return;
     const headers = columns.map((c) => c.label);
     const rows = data.map((row) =>
-      columns.map((c) => sanitizeCsvValue(computeCellValue(c, row)))
+      columns.map((c) => csvCell(computeCellValue(c, row), true))
     );
-    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const csv = [csvRow(headers), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

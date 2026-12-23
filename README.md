@@ -53,25 +53,25 @@ Sentry is not an ERP. It does not manage orders, products, or customers. It conn
 git clone https://github.com/hightower-systems/sentry-wms.git
 cd sentry-wms
 
-# Copy environment config and generate required secrets
-cp .env.example .env
-# Then edit .env and set each of:
-#   JWT_SECRET            -- openssl rand -hex 32
-#   SENTRY_ENCRYPTION_KEY -- python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-#   REDIS_PASSWORD        -- python -c "import secrets; print(secrets.token_hex(32))"
-# Startup hard-fails if any of these are missing.
+# Choose one mode in a fresh clone with Python 3.9+ and Docker Compose
+python3 tools/boot.py demo
+# For a warehouse with no sample inventory or orders, use this instead
+# python3 tools/boot.py empty
+```
 
-# Start PostgreSQL + API + Admin Panel + Redis + Celery worker
-docker compose up -d
+Open http://localhost:8080 and sign in as `admin` with the generated
+`ADMIN_PASSWORD` in the local `.env`. Keep this file private. The API
+health endpoint is http://localhost:5000/api/health.
 
-# Or start with a clean system (no demo data):
-# SKIP_SEED=true docker compose up -d
+The setup needs a running local Docker daemon, Compose with
+`up --wait-timeout`, and free loopback ports 5000, 5432 and 8080.
+It generates separate secrets and a new project name, then builds and
+waits for the services. Keep the same `.env` and run
+`docker compose up -d --wait` to resume after `docker compose down`.
+Use a separate clone for another mode. See the [deployment guide](docs/deployment.md)
+for troubleshooting, upgrades and separate production credentials.
 
-# API is now running at http://localhost:5000
-# Admin panel is now running at http://localhost:8080
-# Health check: http://localhost:5000/api/health
-# Admin login is admin/admin on fresh installs (forced password change on first login)
-
+```bash
 # For local development with Vite dev-server and hot reload:
 # docker compose -f docker-compose.yml -f docker-compose.dev.yml up
 

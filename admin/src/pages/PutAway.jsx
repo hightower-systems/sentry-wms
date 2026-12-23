@@ -1,3 +1,4 @@
+import { csvRow } from '../utils/csv.js';
 import { useState, useEffect } from 'react';
 import { api } from '../api.js';
 import { useWarehouse } from '../warehouse.jsx';
@@ -12,15 +13,9 @@ import Modal from '../components/Modal.jsx';
 // Auto-fit grid means the row count flexes 8-12+ wide depending on
 // viewport.
 
-function csvEscape(v) {
-  if (v === null || v === undefined) return '';
-  const s = String(v);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
 function downloadCsv(filename, headerRow, dataRows) {
   const lines = [headerRow.join(',')];
-  for (const r of dataRows) lines.push(r.map(csvEscape).join(','));
+  for (const r of dataRows) lines.push(csvRow(r));
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

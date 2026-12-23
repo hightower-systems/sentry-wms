@@ -60,7 +60,7 @@ def _fresh_cache():
 
 
 class TestTokenCacheBehaviour:
-    def test_cache_hit_avoids_db_after_first_call(self, probe_app):
+    def test_auth_rechecks_even_on_metadata_cache_hit(self, probe_app):
         token_id = insert_token(plaintext="cache-hit-target")
         try:
             first = probe_app.get(
@@ -68,17 +68,15 @@ class TestTokenCacheBehaviour:
             )
             assert first.status_code == 200
 
-            # Patch the DB-reaching function; a second call must NOT
-            # hit it because the cache entry is still fresh.
-            with patch(
-                "services.token_cache._fetch_by_hash",
-                side_effect=AssertionError(
-                    "cache should have satisfied this call"
-                ),
-            ):
+            with patch("services.token_cache._fetch_by_hash",
+                       wraps=token_cache._fetch_by_hash) as fetch:
+                key = sha256_with_pepper("cache-hit-target")
+                assert token_cache.get_by_hash(key)["token_id"] == token_id
+                fetch.assert_not_called()
                 second = probe_app.get(
                     "/probe", headers={"X-WMS-Token": "cache-hit-target"}
                 )
+                fetch.assert_called_once_with(key)
             assert second.status_code == 200
         finally:
             delete_token(token_id)
@@ -98,9 +96,9 @@ class TestTokenCacheBehaviour:
                 "services.token_cache._fetch_by_hash",
                 side_effect=counting_fetch,
             ):
-                probe_app.get("/probe", headers={"X-WMS-Token": "ttl-target"})
-                probe_app.get("/probe", headers={"X-WMS-Token": "ttl-target"})
-                probe_app.get("/probe", headers={"X-WMS-Token": "ttl-target"})
+                token_cache.get_by_hash(sha256_with_pepper("ttl-target"))
+                token_cache.get_by_hash(sha256_with_pepper("ttl-target"))
+                token_cache.get_by_hash(sha256_with_pepper("ttl-target"))
             assert calls["count"] == 3, (
                 "with TTL=0 every request should re-fetch from the DB"
             )
@@ -108,15 +106,8 @@ class TestTokenCacheBehaviour:
             token_cache._testing_override_ttl(60)
             delete_token(token_id)
 
-    def test_revocation_visible_within_ttl_window(self, probe_app):
-        """Documented contract: a token revoked in the admin panel
-        stops working within TTL_SECONDS (60s in prod) even without
-        pubsub. v1.5.1 V-205 (#146) adds Redis pubsub for targeted
-        sub-second invalidation; this test still exercises the TTL
-        backstop path by mutating the DB directly (no publish), to
-        prove the per-entry TTL continues to protect against a down
-        pubsub channel.
-        """
+    def test_revocation_visible_before_ttl_expires(self, probe_app):
+        """The decorator must ignore stale metadata even without pubsub."""
         token_id = insert_token(plaintext="revoke-after-warm")
         try:
             first = probe_app.get(
@@ -140,9 +131,7 @@ class TestTokenCacheBehaviour:
             )
             assert cached["status"] == "active"
 
-            # Expire the cache entry (TTL elapsed) and repoll; fresh
-            # fetch sees status=revoked and the decorator rejects.
-            token_cache.clear()
+            # Repoll without clearing the stale entry.
             resp = probe_app.get(
                 "/probe", headers={"X-WMS-Token": "revoke-after-warm"}
             )
@@ -251,3 +240,18 @@ class TestInvalidation:
         # Publisher stays None -> invalidate() falls back to local-only.
         assert tc._redis_publisher is None
         tc.invalidate(1)  # must not raise
+
+
+def test_repeated_invalidation_bounds_refresh_without_caching_denial(monkeypatch):
+    calls = []
+
+    def changing_row(key):
+        calls.append(key)
+        token_cache._invalidate_token_id_local(7)
+        return {"token_id": 7}
+
+    monkeypatch.setattr(token_cache, "_fetch_by_hash", changing_row)
+    assert token_cache.get_by_hash("synthetic") is None
+    assert len(calls) == 2
+    monkeypatch.setattr(token_cache, "_fetch_by_hash", lambda key: {"token_id": 7})
+    assert token_cache.get_by_hash("synthetic") == {"token_id": 7}

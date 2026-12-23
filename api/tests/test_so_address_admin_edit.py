@@ -74,7 +74,7 @@ def _seed_so(status="OPEN", **address):
     return so_id
 
 
-def _seed_user(role="USER", username=None):
+def _seed_user(role="USER", username=None, warehouse_ids=(1,)):
     """Create a USER (or ADMIN) so we can log in as that role."""
     username = username or f"u288-{uuid.uuid4().hex[:6]}"
     pw_hash = bcrypt.hashpw(b"pw", bcrypt.gensalt(rounds=4)).decode()
@@ -83,9 +83,9 @@ def _seed_user(role="USER", username=None):
     try:
         cur.execute(
             "INSERT INTO users "
-            "(username, password_hash, full_name, role, external_id) "
-            "VALUES (%s, %s, 't288', %s, %s) RETURNING user_id",
-            (username, pw_hash, role, str(uuid.uuid4())),
+            "(username, password_hash, full_name, role, warehouse_ids, external_id) "
+            "VALUES (%s, %s, 't288', %s, %s, %s) RETURNING user_id",
+            (username, pw_hash, role, list(warehouse_ids), str(uuid.uuid4())),
         )
         cur.fetchone()
     finally:
@@ -136,6 +136,12 @@ class TestStatusGate:
         assert resp.status_code == 403
         body = resp.get_json()
         assert body["current_status"] == "PICKED"
+
+    def test_no_warehouse_grants_hide_open_order(self, client):
+        so_id = _seed_so(status="OPEN")
+        headers = _login(client, _seed_user(warehouse_ids=()))
+        response = _patch(client, headers, so_id, {"billing_address_city": "Example"})
+        assert response.status_code == 404
 
     def test_non_admin_can_edit_at_open(self, client):
         so_id = _seed_so(status="OPEN")

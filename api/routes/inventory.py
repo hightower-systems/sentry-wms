@@ -15,6 +15,7 @@ from middleware.auth_middleware import require_auth, check_warehouse_access
 from middleware.db import with_db
 from schemas.cycle_count import CreateCycleCountRequest, SubmitCycleCountRequest
 from services.audit_service import write_audit_log
+from services.pick_stock import release_count_hold
 from utils.validation import validate_body
 
 inventory_bp = Blueprint("inventory", __name__)
@@ -53,8 +54,8 @@ def create_cycle_count(validated):
         result = g.db.execute(
             text(
                 """
-                INSERT INTO cycle_counts (warehouse_id, bin_id, status, assigned_to, external_id)
-                VALUES (:wh, :bid, :status, :user, :ext_id)
+                INSERT INTO cycle_counts (warehouse_id, bin_id, status, assigned_to, external_id, created_at)
+                VALUES (:wh, :bid, :status, :user, :ext_id, clock_timestamp())
                 RETURNING count_id
                 """
             ),
@@ -187,6 +188,17 @@ def get_cycle_count(count_id):
     })
 
 
+def _snapshot_matches(count, item_id, expected):
+    """Movement before submission makes the timing of the physical scan uncertain."""
+    rows = g.db.execute(text("""
+        SELECT warehouse_id, quantity_on_hand, updated_at FROM inventory
+        WHERE bin_id = :bid AND item_id = :iid ORDER BY inventory_id FOR UPDATE
+    """), {"bid": count.bin_id, "iid": item_id}).fetchall()
+    return (sum(row.quantity_on_hand for row in rows) == expected
+            and all(row.warehouse_id == count.warehouse_id and row.updated_at
+                    and row.updated_at <= count.created_at for row in rows))
+
+
 @inventory_bp.route("/cycle-count/submit", methods=["POST"])
 @require_auth
 @validate_body(SubmitCycleCountRequest)
@@ -201,14 +213,16 @@ def submit_cycle_count(validated):
     # read an open status and each re-insert the unexpected lines, duplicating
     # them. With the lock, the second submit blocks here until the first
     # commits, then re-reads the flipped status and is rejected below.
+    # Serialize observations with the reviewer's FOR SHARE on the bin.
+    # This also covers unexpected items with no inventory row to lock.
     cc = g.db.execute(
         text(
             """
-            SELECT cc.count_id, cc.bin_id, cc.status, cc.warehouse_id, b.bin_code
+            SELECT cc.count_id, cc.bin_id, cc.status, cc.warehouse_id, cc.created_at, b.bin_code
             FROM cycle_counts cc
             JOIN bins b ON b.bin_id = cc.bin_id
             WHERE cc.count_id = :cid
-            FOR UPDATE OF cc
+            FOR UPDATE OF cc FOR NO KEY UPDATE OF b
             """
         ),
         {"cid": count_id},
@@ -225,6 +239,9 @@ def submit_cycle_count(validated):
         return jsonify({"error": f"Cycle count status is {cc.status}, cannot submit"}), 400
 
     username = g.current_user["username"]
+    ids = [line.count_line_id for line in submitted_lines if line.count_line_id is not None]
+    if len(ids) != len(set(ids)):
+        return jsonify({"error": "Duplicate count line"}), 400
     adjustments = []
     lines_with_variance = 0
     lines_matched = 0
@@ -241,20 +258,14 @@ def submit_cycle_count(validated):
             if not item_id:
                 return jsonify({"error": "item_id required for unexpected lines"}), 400
 
-            # Idempotent per (count_id, item_id): a count covers one bin, so an
-            # item belongs to exactly one line. If a line for this item already
-            # exists -- a duplicate entry within this payload, or an item that
-            # was already snapshotted -- skip it rather than inserting a second
-            # line and a second pending adjustment (which would double-count on
-            # approval). The cross-submit double is prevented by the FOR UPDATE
-            # lock above; this guards a single dirty payload, and
-            # uq_cycle_count_lines_count_item is the DB backstop.
             already = g.db.execute(
                 text("SELECT 1 FROM cycle_count_lines WHERE count_id = :cid AND item_id = :iid"),
                 {"cid": count_id, "iid": item_id},
             ).fetchone()
             if already:
-                continue
+                return jsonify({"error": "Duplicate count item"}), 400
+            if not _snapshot_matches(cc, item_id, 0):
+                return jsonify({"error": "Stock changed during counting. Recount the bin."}), 409
 
             new_line = g.db.execute(
                 text(
@@ -320,6 +331,9 @@ def submit_cycle_count(validated):
         if not cl:
             return jsonify({"error": f"Count line {cl_id} not found on this cycle count"}), 400
 
+        if not _snapshot_matches(cc, cl.item_id, cl.expected_quantity):
+            return jsonify({"error": "Stock changed during counting. Recount the bin."}), 409
+
         # 1. Update count line
         g.db.execute(
             text(
@@ -371,6 +385,11 @@ def submit_cycle_count(validated):
                 "adjustment_id": adj_id,
             })
         else:
+            try:
+                release_count_hold(g.db, count_id, cl.item_id, cc.bin_id, cc.warehouse_id)
+            except ValueError as exc:
+                g.db.rollback()
+                return jsonify({"error": str(exc)}), 409
             lines_matched += 1
 
         # 4. Update last_counted_at
@@ -385,7 +404,7 @@ def submit_cycle_count(validated):
     final_status = COUNT_VARIANCE if lines_with_variance > 0 else COUNT_COMPLETED
     g.db.execute(
         text(
-            "UPDATE cycle_counts SET status = :status, completed_at = NOW() WHERE count_id = :cid"
+            "UPDATE cycle_counts SET status = :status, snapshot_checked = TRUE, completed_at = NOW() WHERE count_id = :cid"
         ),
         {"status": final_status, "cid": count_id},
     )

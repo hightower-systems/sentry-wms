@@ -192,3 +192,9 @@ class TestIdempotency:
         once = scrub_secrets(msg)
         twice = scrub_secrets(once)
         assert once == twice
+
+
+@pytest.mark.parametrize("port", ["bad", "99999"])
+def test_malformed_port_does_not_break_error_reporting(port):
+    message = f"Unavailable https://operator:synthetic@example.invalid:{port}/items"
+    assert scrub_secrets(message) == "Unavailable ***REDACTED-URL***"

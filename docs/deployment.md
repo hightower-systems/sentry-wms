@@ -4,34 +4,37 @@
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Node.js 18+ (for mobile app development)
+- Python 3.9+ and a running local Docker engine with Compose supporting `up --wait-timeout`
+- Free loopback ports 5432, 5000 and 8080
+- Node.js 22.13+ for mobile app development
 
 ### Setup
 
 ```bash
 git clone https://github.com/hightower-systems/sentry-wms.git
 cd sentry-wms
-cp .env.example .env
-# Generate the five required secrets and paste them into .env:
-#   JWT_SECRET                -- openssl rand -hex 32
-#   SENTRY_ENCRYPTION_KEY     -- python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-#   SENTRY_TOKEN_PEPPER       -- python -c "import secrets; print(secrets.token_hex(32))"
-#   SENTRY_PUBSUB_HMAC_KEY    -- python -c "import secrets; print(secrets.token_hex(32))"
-#   REDIS_PASSWORD            -- python -c "import secrets; print(secrets.token_hex(32))"
-# docker compose refuses to interpolate when any of these are missing,
-# and the api / dispatcher containers refuse to boot on weak / placeholder
-# values (V-201). Use the generators above for production deploys.
-docker compose up -d
+python3 tools/boot.py demo
 ```
 
-This starts five containers:
+Choose `empty` in place of `demo` for only an admin, default warehouse,
+zones, bins and settings. Both modes generate a unique Compose project
+and private `.env` with database, admin and Redis passwords, JWT secret,
+Fernet key, token pepper and pubsub signing key. Open http://localhost:8080
+and sign in as `admin` using `ADMIN_PASSWORD` from that file.
 
-- **sentry-db** -- PostgreSQL 16 on port 5432 (bound to localhost only)
-- **sentry-api** -- Flask API on port 5000
-- **sentry-redis** -- Redis 7 (broker for Celery, no host port)
-- **sentry-celery** -- Celery worker for connector sync tasks
-- **sentry-admin** -- React admin panel served by nginx on port 8080
+Postgres, Redis, the API, nginx admin, Celery worker and scheduler,
+snapshot keeper, webhook dispatcher and connector publisher run together.
+Use `docker compose ps -a` and `docker compose logs SERVICE` to diagnose
+an unhealthy service. Keep secrets and logs private. Check the Docker daemon,
+available ports and shell overrides first. After a build failure use
+`docker compose up --build -d --wait` with the existing file.
+Stop with `docker compose down` and resume with `docker compose up -d --wait`.
+
+Initialization runs once per empty database volume. Changing the mode or
+password in the file cannot reseed an existing database. Keep the project
+name, keys and data together. If initialization failed partway, preserve the
+volume for diagnosis and start separately from a new clone. Never remove a
+volume to switch modes.
 
 For local development with Vite dev-server and hot reload:
 
@@ -54,79 +57,85 @@ database during the postgres image's first-init (see
 `db/create-test-db.sql`). Run the suite with:
 
 ```bash
-docker exec \
-  -e TEST_DATABASE_URL=postgresql://sentry:sentry@db:5432/sentry_test \
-  sentry-api pytest tests/
+docker compose exec api sh -c 'TEST_DATABASE_URL="${DATABASE_URL%/*}/sentry_test" python -m pytest tests/'
 ```
 
-If you migrated from a pre-v1.7.0 stack, the existing postgres volume
-will not have the test database; run `docker compose down -v && docker
-compose up -d` to re-init from scratch, or create the test database
-manually:
+If an older local development installation lacks the test database,
+create it separately before running tests.
 
 ```bash
-docker exec sentry-db psql -U sentry -d postgres \
-  -c "CREATE DATABASE sentry_test;"
-docker exec -i sentry-db psql -U sentry -d sentry_test \
-  < db/schema.sql
+docker compose exec db psql -U sentry -d postgres -c "CREATE DATABASE sentry_test;"
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U sentry -d sentry_test < db/schema.sql
 ```
-
-### Admin Login
-
-Fresh installs seed the admin user as `admin` / `admin` with `must_change_password=true`. Auth middleware blocks every endpoint except change-password and logout until you set a new password from the first-login screen.
-
-To skip the forced change (CI, deterministic dev environments), set `ADMIN_PASSWORD` in your `.env`. The seed uses that value directly and prints it on startup:
-
-```bash
-docker compose logs db | grep "Admin password"
-```
-
-### Demo Data
-
-The default seed includes 1 warehouse, 6 zones, 16 bins, 20 items, 5 POs, and 20 SOs for testing. To start with a clean system:
-
-```bash
-SKIP_SEED=true docker compose up -d
-```
-
-### Running Tests
-
-```bash
-docker compose exec api python -m pytest tests/ -x -q
-```
-
-647 backend tests using transaction-rollback isolation (54 skipped inside the
-api container for infrastructure-config assertions; run on the host with
-`python -m pytest tests/` to get full coverage).
-
----
 
 ## Upgrading
 
-When upgrading Sentry WMS, you MUST rebuild Docker images after pulling new code. Python or JavaScript dependencies may have changed, and cached images will not include new dependencies.
+Before upgrading, record the running revision, Compose project name,
+database volume, credentials and bind addresses. Back up the database and
+configuration and rehearse restoring them. Keep the same project name,
+volume and keys. Use service names with `docker compose exec` now that
+container names are project-specific.
 
-Correct upgrade procedure:
+**Scanner access changes on production upgrades.** Earlier production
+Compose published ports 5000 and 8080 on all interfaces. Both now bind
+to loopback by default. Before cutover, route traffic through a same-host
+HTTPS reverse proxy or explicitly set `API_BIND_HOST` and `ADMIN_BIND_HOST`
+to the appropriate private interface addresses with network access controls.
+Test from an actual handheld before resuming work. Local health checks
+cannot verify that network path.
+
+### Production example from schema 084
+
+Use the original production directory and project flags throughout. Supply
+the required production settings below, including a fresh
+`PRODUCTION_ADMIN_PASSWORD` even for an existing database. This setting
+does not rotate an existing account. Drain clients and external writers,
+pause any external scheduler and confirm the target release before starting.
+The following Bash example assumes a fast-forward to that release and a
+database confirmed at 084. Review outstanding migrations individually for
+any other starting point. From 081, apply 082–084 in order first.
 
 ```bash
-git pull
-docker compose down
-docker compose build
-docker compose up -d
+(
+  set -e
+  stack=(docker compose -f docker-compose.prod.yml)
+  "${stack[@]}" stop
+  git pull --ff-only
+  "${stack[@]}" build
+  "${stack[@]}" up -d --wait db
+  for migration in db/migrations/085_receiving_replay.sql db/migrations/086_event_commit_order.sql; do
+    "${stack[@]}" exec -T db sh -ec 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$migration"
+  done
+  "${stack[@]}" up -d --wait
+)
 ```
 
-If you see `ModuleNotFoundError` or similar errors after upgrading, you skipped the build step.
-
-Starting in v1.4.2, `sentry-api` detects this condition at startup: if the Docker image's baked-in version does not match the source code version, the container logs a clear upgrade-procedure message and exits with code 2 rather than crashing a worker with a dependency error.
-
----
+Initialization scripts only run on an empty volume. Verify each migration
+succeeded before resuming operations. Migration 085 requires explicit opt-in
+for over-receiving. Follow the [086 event runbook](runbooks/event-commit-order.md)
+for consumer checks. If a migration fails, keep writers paused and check which
+changes committed before retrying. For rollback, restore the matching code,
+keys and backup together after reconciling any later writes.
 
 ## Production
 
+For independent merchants, provision separate deployments. Review
+[merchant isolation and emergency recovery](runbooks/merchant-recovery.md)
+before enabling access or restoring a backup.
+
 ### Required Environment Variables
 
-All of the following are required. `docker compose` refuses to start if any are missing:
+Use a separate production project, database volume and secret store.
+Generate fresh values for every secret. Never copy a local bootstrap file.
+The commands below are shell examples. Store their results, never literal
+command substitutions, in your production configuration. Use URL-safe
+credentials for the database and Redis URLs. Retention and mapping settings
+have defaults.
 
 ```bash
+# Required even on upgrades. Only used to create the first admin on a new volume.
+PRODUCTION_ADMIN_PASSWORD=$(openssl rand -hex 32)
+
 # Application auth
 JWT_SECRET=$(openssl rand -hex 32)
 
@@ -156,19 +165,15 @@ SENTRY_INBOUND_SOURCE_PAYLOAD_RETENTION_DAYS=90
 # silently degraded to 4096 with no signal).
 SENTRY_INBOUND_MAX_BODY_KB=256
 
-# Inbound mapping-document directory (v1.7.0 #279). Default
-# /db/mappings (absolute, matches the docker-compose ./db:/db volume
-# mount). The mapping_loader reads <source_system>.yaml files from
-# this directory at boot. Override only when running outside docker.
-SENTRY_INBOUND_MAPPINGS_DIR=/db/mappings
+# Production Compose reads baked-in mappings from /app/db/mappings.
+# The local source mount uses /db/mappings.
 
 # Redis broker password (Celery)
 REDIS_PASSWORD=$(python -c "import secrets; print(secrets.token_hex(32))")
 
 # Database
-DATABASE_URL=postgresql://user:pass@db:5432/sentry
 POSTGRES_USER=your-db-user
-POSTGRES_PASSWORD=your-db-password
+POSTGRES_PASSWORD=$(openssl rand -hex 32)
 
 # Allowed browser origins for the admin panel / mobile
 CORS_ORIGINS=https://your-admin-domain.com
@@ -182,16 +187,19 @@ The app does not auto-generate a replacement -- missing values raise
 
 ### Production Docker Compose
 
-Use `docker-compose.prod.yml` which has no source volume mounts:
+For upgrades, review [scanner access and migration order](#upgrading)
+first. Production defaults to loopback even on previously LAN-accessible
+hosts. For a new installation, use the standalone production file:
 
 ```bash
-docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml up --build -d --wait
 ```
 
 Key differences from the dev compose:
 
 - No `./api:/app`, `./db:/db`, or `./admin:/app` volume mounts
-- `SKIP_SEED=true` by default
+- Only minimal setup is supported. Sign in as `admin` with `PRODUCTION_ADMIN_PASSWORD` on a new install. Existing passwords remain unchanged.
+- Run exactly one Celery beat scheduler. Stop any separately managed beat before bringing this stack up.
 - Every secret required via env var (no defaults); hard-fail on missing
 - `FLASK_ENV=production` hardcoded
 - Redis requires `--requirepass $REDIS_PASSWORD`; Celery broker URL uses

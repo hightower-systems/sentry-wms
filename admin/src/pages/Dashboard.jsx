@@ -1,3 +1,4 @@
+import { csvRow } from '../utils/csv.js';
 import { useState, useEffect, useMemo } from 'react';
 import { api } from '../api.js';
 import { formatDateOnly } from '../utils/date.js';
@@ -66,14 +67,14 @@ function rangeForPreset(key, customStart, customEnd) {
 function downloadProductivityCsv(payload) {
   const events = payload.events_visible || [];
   const headerCells = ['User', ...events.map((slug) => EVENT_LABELS[slug]?.title || slug), 'Total'];
-  const rows = [headerCells.join(',')];
+  const rows = [csvRow(headerCells)];
   for (const u of payload.users || []) {
     const cells = [
       u.display_name || u.username,
-      ...events.map((slug) => String(u.metrics[slug] ?? 0)),
-      String(u.total ?? 0),
+      ...events.map((slug) => u.metrics[slug] ?? 0),
+      u.total ?? 0,
     ];
-    rows.push(cells.map((v) => (String(v).includes(',') ? `"${v}"` : v)).join(','));
+    rows.push(csvRow(cells));
   }
   const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);

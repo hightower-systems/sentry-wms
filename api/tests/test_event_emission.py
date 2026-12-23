@@ -243,7 +243,7 @@ class TestReviewAdjustmentEmission:
         not the submitter."""
         adj_id = _insert_pending_adjustment(
             item_id=1,
-            bin_id=seed_data["staging_bin_id"],
+            bin_id=3,  # Seeded with 50 units of item 1.
             warehouse_id=seed_data["warehouse_id"],
             quantity_change=-3,
             reason_code="DAMAGE",
@@ -907,7 +907,7 @@ class TestIdempotentReplay:
     ):
         adj_id = _insert_pending_adjustment(
             item_id=1,
-            bin_id=seed_data["staging_bin_id"],
+            bin_id=3,  # Seeded with 50 units of item 1.
             warehouse_id=seed_data["warehouse_id"],
             quantity_change=-1,
             reason_code="CORRECTION",

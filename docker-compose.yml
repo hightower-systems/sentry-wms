@@ -2,11 +2,11 @@
 services:
   db:
     image: postgres:16
-    container_name: sentry-db
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-sentry}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentry}
       POSTGRES_DB: ${POSTGRES_DB:-sentry}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       SKIP_SEED: ${SKIP_SEED:-false}
     ports:
       - "127.0.0.1:5432:5432"
@@ -14,9 +14,7 @@ services:
       - pgdata:/var/lib/postgresql/data
       # v1.7.0 test-DB isolation: 00- runs first so the empty
       # sentry_test database exists before schema.sql loads into
-      # `sentry`. Existing volumes need `docker compose down -v` to
-      # pick this up; the postgres image runs init scripts only on a
-      # virgin data dir.
+      # `sentry`. See docs/deployment.md for existing volumes.
       - ./db/create-test-db.sql:/docker-entrypoint-initdb.d/00-create-test-db.sql
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
       - ./db/seed-apartment-lab.sql:/seed-data/seed-apartment-lab.sql
@@ -27,16 +25,17 @@ services:
       - ./db/schema.sql:/seed-data/schema-for-test-db.sql
       - ./db/load-schema-into-test-db.sh:/docker-entrypoint-initdb.d/03-load-schema-into-test-db.sh
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sentry"]
+      # TCP only: the temporary server used during init listens on the socket alone.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 5
+      start_period: 60s
 
   api:
     build:
       context: .
       dockerfile: ./api/Dockerfile
-    container_name: sentry-api
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-sentry}:${POSTGRES_PASSWORD:-sentry}@db:5432/${POSTGRES_DB:-sentry}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env -- see .env.example}
@@ -96,10 +95,15 @@ services:
     volumes:
       - ./api:/app
       - ./db:/db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
   redis:
     image: redis:7-alpine
-    container_name: sentry-redis
     restart: unless-stopped
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}"]
     environment:
@@ -121,7 +125,6 @@ services:
     build:
       context: .
       dockerfile: ./api/Dockerfile
-    container_name: sentry-snapshot-keeper
     command: python -m services.snapshot_keeper
     restart: unless-stopped
     depends_on:
@@ -162,7 +165,6 @@ services:
     build:
       context: .
       dockerfile: ./api/Dockerfile
-    container_name: sentry-webhook-dispatcher
     command: python -m services.webhook_dispatcher
     restart: unless-stopped
     depends_on:
@@ -238,7 +240,6 @@ services:
     build:
       context: .
       dockerfile: ./api/Dockerfile
-    container_name: sentry-connector-publisher
     command: python -m services.connector_publisher
     restart: unless-stopped
     depends_on:
@@ -275,11 +276,10 @@ services:
       retries: 3
       start_period: 15s
 
-  celery-worker:
+  celery-worker: &worker
     build:
       context: .
       dockerfile: ./api/Dockerfile
-    container_name: sentry-celery
     command: celery -A jobs worker --loglevel=info --pool=solo
     restart: unless-stopped
     depends_on:
@@ -297,10 +297,24 @@ services:
     volumes:
       - ./api:/app
       - ./db:/db
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A jobs inspect ping -d celery@$$HOSTNAME"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+
+  celery-beat:
+    <<: *worker
+    command: celery -A jobs beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /tmp/celerybeat-schedule"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   admin:
     build: ./admin
-    container_name: sentry-admin
     ports:
       # V-040: same rationale as the api service -- loopback only by default.
       # Warehouse deployments that need LAN access (e.g. tablets/scanners)
@@ -308,7 +322,13 @@ services:
       # or set ADMIN_BIND_HOST=0.0.0.0 in .env for LAN-dev convenience (#64).
       - "${ADMIN_BIND_HOST:-127.0.0.1}:8080:8080"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:

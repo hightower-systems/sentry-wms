@@ -397,6 +397,30 @@ class TestUnknownOperator:
 
 
 class TestIdempotencyReplay:
+    def test_replay_is_bound_to_original_order(self, client, dockd_token):
+        original = _seed_shipped()[1]
+        other = _seed_shipped()[1]
+        body = _void_body()
+        token = dockd_token["plaintext"]
+        assert _post_void(client, token, original, body).status_code == 200
+        response = _post_void(client, token, other, body)
+        assert response.status_code == 409
+        assert "X-Idempotent-Replay" not in response.headers
+
+    def test_recheck_warehouse_grant_before_replay(self, client, dockd_token):
+        so_number = _seed_shipped()[1]
+        body = _void_body()
+        args = (client, dockd_token["plaintext"], so_number, body)
+        assert _post_void(*args).status_code == 200
+        with get_raw_connection().cursor() as cur:
+            cur.execute(
+                "UPDATE wms_tokens SET warehouse_ids = ARRAY[]::bigint[] WHERE token_id = %s",
+                (dockd_token["token_id"],),
+            )
+        response = _post_void(*args)
+        assert response.status_code == 404
+        assert "X-Idempotent-Replay" not in response.headers
+
     def test_same_key_same_body_replays(self, client, dockd_token):
         so_id, so_number, fid = _seed_shipped()
         key = str(uuid.uuid4())

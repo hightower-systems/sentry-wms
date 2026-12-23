@@ -418,3 +418,15 @@ describe('Tokens create-modal checkbox scope pickers (#159)', () => {
     expect(body.inbound_resources).toContain('customers');
   });
 });
+
+it('shows token metadata without revealing credentials or offering a CSV download', async () => {
+  apiGetMock.mockResolvedValueOnce(await jsonResponse({ tokens: [{
+    token_id: 7, token_name: 'Warehouse reader', status: 'active',
+    warehouse_ids: [1], endpoints: ['events.poll'], event_types: ['receipt.completed'],
+    token: 'synthetic-plaintext', token_hash: 'synthetic-digest',
+  }] }));
+  const view = render(<MemoryRouter><Tokens /></MemoryRouter>);
+  await view.findByText('Warehouse reader');
+  expect(view.container.innerHTML).not.toMatch(/synthetic-plaintext|synthetic-digest/);
+  expect(view.queryByRole('button', { name: 'Export CSV' })).toBeNull();
+});

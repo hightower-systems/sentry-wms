@@ -7,6 +7,19 @@
  * hooks/useBatchedReceive.js.
  */
 
+/** Identity of a PO line, or of a receive entry aimed at one. */
+export const lineKey = (entry) => entry.po_line_id || entry.item_id;
+
+/** Offer every open match, or every match when all would be overages. */
+export function receiveCandidates(lines, barcode, getPending = () => 0) {
+  const matches = lines.filter(
+    (l) => l.upc === barcode || l.sku === barcode || l.item_barcode === barcode
+  );
+  const open = matches.filter((l) =>
+    l.quantity_received + getPending(lineKey(l)) < l.quantity_ordered);
+  return open.length ? open : matches;
+}
+
 /**
  * Annotate each PO line with its effective received count (server-confirmed
  * plus optimistic pending) and sort so still-needed lines stay at the top
@@ -14,10 +27,10 @@
  * the original line order is preserved via an explicit index tiebreak, so the
  * result does not depend on the JS engine's sort stability.
  */
-export function orderReceiveLines(lines, pendingByItem = {}) {
+export function orderReceiveLines(lines, pendingByLine = {}) {
   return lines
     .map((line, index) => {
-      const pending = pendingByItem[line.item_id] || 0;
+      const pending = pendingByLine[lineKey(line)] || 0;
       const received = line.quantity_received + pending;
       return {
         line,

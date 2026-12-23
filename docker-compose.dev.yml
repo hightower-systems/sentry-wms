@@ -21,11 +21,13 @@ services:
 
   admin:
     image: node:20-alpine
-    container_name: sentry-admin-dev
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/"]
+      start_period: 120s
     working_dir: /app
     command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       - ./admin:/app
       - /app/node_modules

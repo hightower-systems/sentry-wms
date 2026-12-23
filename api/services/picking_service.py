@@ -8,10 +8,12 @@ from datetime import datetime, timezone
 from flask import g, has_request_context
 from sqlalchemy import text
 
+from services import reopen
+
 from services.audit_service import write_audit_log
 from services.connector_stub import enrich_order
 from services.events_service import emit_event, get_user_external_id, resolve_source_external_id
-from services.inventory_service import add_inventory
+from services.pick_stock import consume_reservation, lock_pick_stock, pending_sales_claims
 
 from constants import (
     BATCH_OPEN, BATCH_IN_PROGRESS, BATCH_COMPLETED, BATCH_CANCELLED,
@@ -74,6 +76,10 @@ def _plan_coverage(db, so_lines_by_item, warehouse_id):
                 WHERE inv.item_id = :item_id
                   AND inv.warehouse_id = :wh
                   AND (inv.quantity_on_hand - inv.quantity_allocated) > 0
+                  AND inv.lot_number IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM inventory other
+                      WHERE other.item_id = inv.item_id AND other.bin_id = inv.bin_id
+                        AND other.inventory_id <> inv.inventory_id)
                   AND b.bin_type IN (:bin_pickable, :bin_pickable_staging)
                 ORDER BY
                   b.pick_sequence ASC,
@@ -131,10 +137,8 @@ def _normalize_so_reservations(db, so_id, warehouse_id):
     unchanged allocation below reserve and task the line exactly like any
     fresh OPEN line. There is no double-book: we release before we
     re-reserve, all inside the caller's single transaction. The inventory
-    decrement walks the item's rows in inventory_id order (the warehouse-wide
-    lock order) and is approximate per bin -- the original reservation never
-    recorded which bin it claimed -- but the item-level total is exact and
-    the allocation pass re-reserves bin-accurately.
+    decrement uses recorded inventory IDs. For older rows without IDs,
+    only proceed when all unprotected units match the outstanding line.
     """
     lines = db.execute(
         text(
@@ -145,31 +149,26 @@ def _normalize_so_reservations(db, so_id, warehouse_id):
         {"sid": so_id},
     ).fetchall()
     for ln in lines:
-        remaining = ln.quantity_allocated - ln.quantity_picked
-        inv_rows = db.execute(
-            text(
-                "SELECT inventory_id, quantity_allocated FROM inventory "
-                " WHERE item_id = :iid AND warehouse_id = :wh "
-                "   AND quantity_allocated > 0 "
-                " ORDER BY inventory_id ASC "
-                " FOR UPDATE"
-            ),
-            {"iid": ln.item_id, "wh": warehouse_id},
-        ).fetchall()
-        for r in inv_rows:
-            if remaining <= 0:
-                break
-            dec = min(remaining, r.quantity_allocated)
-            db.execute(
-                text(
-                    "UPDATE inventory "
-                    "   SET quantity_allocated = quantity_allocated - :d, "
-                    "       updated_at = NOW() "
-                    " WHERE inventory_id = :iid"
-                ),
-                {"d": dec, "iid": r.inventory_id},
-            )
-            remaining -= dec
+        remaining = ln.quantity_allocated - ln.quantity_picked - reopen.release_line(db, ln.so_line_id)
+        if remaining:
+            rows = db.execute(text("""
+                SELECT inventory_id, bin_id, lot_number,
+                       quantity_allocated - quantity_count_hold - quantity_reopened AS units
+                  FROM inventory WHERE item_id = :iid AND warehouse_id = :wh
+                   AND quantity_allocated > quantity_count_hold + quantity_reopened
+                 ORDER BY inventory_id FOR UPDATE
+            """), {"iid": ln.item_id, "wh": warehouse_id}).all()
+            pending = pending_sales_claims(db, ln.item_id, warehouse_id)
+            releases = [(r, r.units - pending.get(r.bin_id, 0)) for r in rows]
+            if (any(qty < 0 or row.lot_number is not None for row, qty in releases)
+                    or sum(qty for _, qty in releases) != remaining):
+                raise ValueError("Reconcile ambiguous legacy reservations before picking")
+            for row, qty in releases:
+                if qty:
+                    db.execute(text("""
+                        UPDATE inventory SET quantity_allocated = quantity_allocated - :qty,
+                               updated_at = clock_timestamp() WHERE inventory_id = :iid
+                    """), {"qty": qty, "iid": row.inventory_id})
         # Drop the line's standing reservation to its picked floor; the
         # allocation pass re-reserves quantity_ordered - quantity_picked.
         db.execute(
@@ -351,6 +350,15 @@ def create_pick_batch(db, so_identifiers, warehouse_id, username, exclude_so_ids
     if not sales_orders:
         raise ValueError("No sales orders to pick (all excluded or empty input)")
 
+    # Serialize against cancellation and status edits before changing reservations.
+    ids = [so.so_id for so in sales_orders]
+    locked = db.execute(text("""
+        SELECT so_id FROM sales_orders WHERE so_id = ANY(:ids)
+          AND warehouse_id = :wh AND status = :status ORDER BY so_id FOR UPDATE
+    """), {"ids": ids, "wh": warehouse_id, "status": SO_OPEN}).all()
+    if len(locked) != len(ids) or _active_batch_by_so(db, ids):
+        raise ValueError("Duplicate or changed order. Refresh before creating a batch.")
+
     # Normalize standing reservations to the picked floor first, so a line
     # that arrived already reserved (phone-order checkout, reserve-at-creation,
     # or a stranded prior allocation) still gets pick_tasks instead of being
@@ -468,6 +476,10 @@ def create_pick_batch(db, so_identifiers, warehouse_id, username, exclude_so_ids
                     WHERE inv.item_id = :item_id
                       AND inv.warehouse_id = :wh
                       AND (inv.quantity_on_hand - inv.quantity_allocated) > 0
+                      AND inv.lot_number IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM inventory other
+                          WHERE other.item_id = inv.item_id AND other.bin_id = inv.bin_id
+                            AND other.inventory_id <> inv.inventory_id)
                       AND b.bin_type IN (:bin_pickable, :bin_pickable_staging)
                     ORDER BY
                       b.pick_sequence ASC,
@@ -672,41 +684,118 @@ def get_next_task(db, batch_id):
     return result
 
 
-def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
-    # 1. Load pick task
-    task = db.execute(
-        text(
-            """
-            SELECT pt.pick_task_id, pt.batch_id, pt.so_id, pt.so_line_id,
-                   pt.to_id, pt.to_line_id,
-                   pt.item_id, pt.bin_id, pt.quantity_to_pick, pt.status,
-                   pt.tote_number
-            FROM pick_tasks pt
-            WHERE pt.pick_task_id = :tid
-            """
-        ),
-        {"tid": pick_task_id},
-    ).fetchone()
+def _lock_pick_orders(db, batch_id, task_id=None):
+    # Individual cancellations lock an order before releasing its reservations.
+    # Follow that order before taking task locks, including all wave siblings.
+    db.execute(text("""
+        SELECT so_id FROM sales_orders WHERE so_id IN (
+            SELECT COALESCE(w.so_id, t.so_id)
+              FROM pick_tasks t LEFT JOIN wave_pick_breakdown w ON w.pick_task_id = t.pick_task_id
+             WHERE t.batch_id = :batch AND (:task IS NULL OR t.pick_task_id = :task)
+        ) ORDER BY so_id FOR UPDATE
+    """), {"batch": batch_id, "task": task_id}).fetchall()
 
-    if not task:
+
+def _lock_scan(db, task_id):
+    # All batch mutations serialize on the header before touching any task.
+    # Lock a second time here for service callers outside the HTTP routes.
+    batch = db.execute(text("""
+        SELECT b.batch_id, b.status, b.warehouse_id FROM pick_batches b
+        JOIN pick_tasks t ON t.batch_id = b.batch_id
+        WHERE t.pick_task_id = :tid FOR UPDATE OF b
+    """), {"tid": task_id}).fetchone()
+    if not batch:
         raise ValueError("Pick task not found")
-    if task.status != TASK_PENDING:
-        raise ValueError(f"Pick task is already {task.status}")
+    _lock_pick_orders(db, batch.batch_id, task_id)
+    task = db.execute(text("""
+        SELECT t.*, i.sku, i.upc, i.barcode_aliases, b.bin_code FROM pick_tasks t
+        JOIN items i ON i.item_id = t.item_id JOIN bins b ON b.bin_id = t.bin_id
+        WHERE t.pick_task_id = :tid AND t.batch_id = :batch AND b.warehouse_id = :wh
+        FOR UPDATE OF t
+    """), {"tid": task_id, "batch": batch.batch_id, "wh": batch.warehouse_id}).fetchone()
+    if not task:
+        raise ValueError("Pick task not found in batch warehouse")
+    if batch.status not in (BATCH_OPEN, BATCH_IN_PROGRESS, BATCH_COMPLETED):
+        raise ValueError("Pick batch is no longer active")
+    if task.status == TASK_PENDING and batch.status == BATCH_COMPLETED:
+        raise ValueError("Pick batch is already complete")
+    return batch, task
 
-    # Cap quantity to task requirement to prevent over-pick
-    if quantity_picked > task.quantity_to_pick:
-        raise ValueError(
-            f"Cannot pick {quantity_picked} - task only requires {task.quantity_to_pick}"
-        )
 
-    # 2. Validate barcode
-    item = db.execute(
-        text("SELECT item_id, sku, upc, barcode_aliases FROM items WHERE item_id = :iid"),
-        {"iid": task.item_id},
-    ).fetchone()
+def _is_retry(task, status, qty, username):
+    if task.status == TASK_PENDING:
+        return False
+    if task.status == status and task.picked_by == username and task.quantity_picked == qty:
+        return True
+    raise ValueError(f"Pick task is already {task.status}")
 
-    if not _barcode_matches(scanned_barcode, item.upc, item.barcode_aliases):
-        raise BarcodeError(f"Wrong item scanned. Expected SKU: {item.sku}")
+
+def _pick_response(db, task, qty, status):
+    data = {"pick_task_id": task.pick_task_id, "sku": task.sku, "status": status,
+            "quantity_picked": qty, "bin_code": task.bin_code}
+    if status == TASK_SHORT:
+        data.update(quantity_to_pick=task.quantity_to_pick, shortage=task.quantity_to_pick - qty,
+                    held_for_count=task.quantity_to_pick - qty, bin_id=task.bin_id, item_id=task.item_id)
+        return {"task": data}
+    data["tote_number"] = task.tote_number
+    remaining = db.execute(
+        text("SELECT COUNT(*) FROM pick_tasks WHERE batch_id = :bid AND status = :pending"),
+        {"bid": task.batch_id, "pending": TASK_PENDING},
+    ).scalar()
+    return {"task": data, "remaining_tasks": remaining}
+
+
+def _sales_shares(db, task, batch):
+    shares = db.execute(text("""
+        SELECT id, so_id, so_line_id, quantity, quantity_picked
+          FROM wave_pick_breakdown WHERE pick_task_id = :tid ORDER BY so_id, id FOR UPDATE
+    """), {"tid": task.pick_task_id}).fetchall()
+    if shares and sum(row.quantity for row in shares) != task.quantity_to_pick:
+        raise ValueError("Wave shares do not match the pick task")
+    parts = shares or [task]
+    ids = [part.so_line_id for part in parts]
+    lines = db.execute(text("""
+        SELECT l.so_id, l.so_line_id FROM sales_order_lines l
+        JOIN sales_orders s ON s.so_id = l.so_id
+        WHERE l.so_line_id = ANY(:ids) AND l.item_id = :item
+          AND s.warehouse_id = :wh AND s.status = :open
+        ORDER BY s.so_id, l.so_line_id FOR UPDATE OF s, l
+    """), {"ids": ids, "item": task.item_id, "wh": batch.warehouse_id, "open": SO_OPEN}).fetchall()
+    if {(p.so_id, p.so_line_id) for p in parts} != {(r.so_id, r.so_line_id) for r in lines}:
+        raise ValueError("Pick order or line is no longer open in this warehouse")
+    return shares
+
+
+def _record_sale_pick(db, task, batch, qty):
+    shares = _sales_shares(db, task, batch)
+    consume_reservation(db, task, batch.warehouse_id, qty)
+    remaining = qty
+    for part in shares or [task]:
+        given = min(remaining, part.quantity) if shares else qty
+        if shares:
+            db.execute(text("""
+                UPDATE wave_pick_breakdown SET quantity_picked = :qty, short_quantity = quantity - :qty
+                WHERE id = :id
+            """), {"id": part.id, "qty": given})
+        db.execute(text("""
+            UPDATE sales_order_lines SET quantity_picked = quantity_picked + :qty
+            WHERE so_line_id = :line
+        """), {"line": part.so_line_id, "qty": given})
+        remaining -= given
+
+
+def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
+    batch, task = _lock_scan(db, pick_task_id)
+    if not _barcode_matches(scanned_barcode, task.upc, task.barcode_aliases):
+        raise BarcodeError(f"Wrong item scanned. Expected SKU: {task.sku}")
+    if _is_retry(task, TASK_PICKED, quantity_picked, username):
+        return _pick_response(db, task, quantity_picked, TASK_PICKED)
+    if quantity_picked <= 0 or quantity_picked > task.quantity_to_pick:
+        raise ValueError(f"Cannot pick {quantity_picked} - task only requires {task.quantity_to_pick}")
+    if task.to_id is None:
+        if quantity_picked != task.quantity_to_pick:
+            raise ValueError("Confirm the full task or report the available units as a short pick")
+        _record_sale_pick(db, task, batch, quantity_picked)
 
     # 3. Update pick task
     db.execute(
@@ -739,75 +828,7 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
             db, task.to_line_id, quantity_picked,
         )
         maybe_promote_header_to_partially_picked(db, task.to_id)
-    else:
-        breakdown = db.execute(
-            text("SELECT id, so_id, so_line_id, quantity FROM wave_pick_breakdown WHERE pick_task_id = :tid ORDER BY so_id"),
-            {"tid": pick_task_id},
-        ).fetchall()
 
-        if breakdown:
-            # Wave pick - update each contributing SO line
-            for bd in breakdown:
-                db.execute(
-                    text(
-                        "UPDATE wave_pick_breakdown SET quantity_picked = quantity WHERE id = :bid"
-                    ),
-                    {"bid": bd.id},
-                )
-                db.execute(
-                    text(
-                        "UPDATE sales_order_lines SET quantity_picked = quantity_picked + :qty WHERE so_line_id = :sol_id"
-                    ),
-                    {"qty": bd.quantity, "sol_id": bd.so_line_id},
-                )
-        else:
-            # Standard pick - single SO line
-            db.execute(
-                text(
-                    "UPDATE sales_order_lines SET quantity_picked = quantity_picked + :qty WHERE so_line_id = :sol_id"
-                ),
-                {"qty": quantity_picked, "sol_id": task.so_line_id},
-            )
-
-    # 5. Update inventory (floor at zero for safety).
-    #
-    # SO picks decrement source on_hand + allocated immediately: the
-    # picked stock is committed to the SO and not returnable through
-    # the SO flow.
-    #
-    # TO picks v1.8.0 (#293): inventory does NOT change at pick time.
-    # The TO reservation (quantity_allocated, set at import) persists
-    # through pick + submit; inventory moves source -> destination
-    # only when an admin approves the picker's submission. A
-    # rejection therefore leaves source stock intact for re-pick;
-    # short-close on the line is the operator-side closeout.
-    if task.to_id is None:
-        db.execute(
-            text(
-                """
-                UPDATE inventory
-                SET quantity_on_hand = GREATEST(0, quantity_on_hand - :picked),
-                    quantity_allocated = GREATEST(0, quantity_allocated - :allocated),
-                    updated_at = NOW()
-                WHERE item_id = :iid AND bin_id = :bid
-                """
-            ),
-            {"picked": quantity_picked, "allocated": task.quantity_to_pick, "iid": task.item_id, "bid": task.bin_id},
-        )
-
-    # 6. Get remaining count
-    remaining = db.execute(
-        text("SELECT COUNT(*) FROM pick_tasks WHERE batch_id = :bid AND status = :task_status"),
-        {"bid": task.batch_id, "task_status": TASK_PENDING},
-    ).scalar()
-
-    # 7. Audit log
-    batch = db.execute(
-        text("SELECT warehouse_id FROM pick_batches WHERE batch_id = :bid"),
-        {"bid": task.batch_id},
-    ).fetchone()
-
-    if task.to_id is not None:
         # v1.8.0 (#292): TO picks log against TO_LINE entity so
         # investigators trace back through the TO lifecycle audit
         # chain rather than mixing with SO picks.
@@ -820,7 +841,7 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
             user_id=username,
             warehouse_id=batch.warehouse_id,
             details={
-                "sku": item.sku,
+                "sku": task.sku,
                 "quantity_to_pick": task.quantity_to_pick,
                 "quantity_picked": quantity_picked,
                 "pick_task_id": pick_task_id,
@@ -839,7 +860,7 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
             user_id=username,
             warehouse_id=batch.warehouse_id,
             details={
-                "sku": item.sku,
+                "sku": task.sku,
                 "quantity_to_pick": task.quantity_to_pick,
                 "quantity_picked": quantity_picked,
                 "pick_task_id": pick_task_id,
@@ -849,53 +870,21 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
             },
         )
 
+    result = _pick_response(db, task, quantity_picked, TASK_PICKED)
     db.commit()
-
-    # 8. Get bin info for response
-    bin_row = db.execute(
-        text("SELECT bin_code FROM bins WHERE bin_id = :bid"),
-        {"bid": task.bin_id},
-    ).fetchone()
-
-    return {
-        "task": {
-            "pick_task_id": pick_task_id,
-            "status": TASK_PICKED,
-            "sku": item.sku,
-            "quantity_picked": quantity_picked,
-            "bin_code": bin_row.bin_code,
-            "tote_number": task.tote_number,
-        },
-        "remaining_tasks": remaining,
-    }
+    return result
 
 
 def short_pick(db, pick_task_id, quantity_available, username):
-    # 1. Load pick task
-    task = db.execute(
-        text(
-            """
-            SELECT pt.pick_task_id, pt.batch_id, pt.so_id, pt.so_line_id, pt.item_id,
-                   pt.bin_id, pt.quantity_to_pick, pt.status, pt.tote_number
-            FROM pick_tasks pt
-            WHERE pt.pick_task_id = :tid
-            """
-        ),
-        {"tid": pick_task_id},
-    ).fetchone()
-
-    if not task:
-        raise ValueError("Pick task not found")
-    if task.status != TASK_PENDING:
-        raise ValueError(f"Pick task is already {task.status}")
-
-    if quantity_available > task.quantity_to_pick:
-        raise ValueError(
-            f"Available quantity {quantity_available} exceeds task requirement "
-            f"{task.quantity_to_pick} - use confirm instead"
-        )
-
+    batch, task = _lock_scan(db, pick_task_id)
+    if task.to_id is not None:
+        raise ValueError("Use the transfer order short-close workflow")
+    if _is_retry(task, TASK_SHORT, quantity_available, username):
+        return _pick_response(db, task, quantity_available, TASK_SHORT)
+    if not 0 <= quantity_available < task.quantity_to_pick:
+        raise ValueError("Short quantity must be below the task requirement - use confirm instead")
     shortage = task.quantity_to_pick - quantity_available
+    _record_sale_pick(db, task, batch, quantity_available)
 
     # 2. Update pick task
     db.execute(
@@ -909,66 +898,6 @@ def short_pick(db, pick_task_id, quantity_available, username):
         {"qty": quantity_available, "user": username, "tid": pick_task_id, "task_status": TASK_SHORT},
     )
 
-    # 3. Update inventory (floor at zero for safety)
-    db.execute(
-        text(
-            """
-            UPDATE inventory
-            SET quantity_on_hand = GREATEST(0, quantity_on_hand - :picked),
-                quantity_allocated = GREATEST(0, quantity_allocated - :allocated),
-                updated_at = NOW()
-            WHERE item_id = :iid AND bin_id = :bid
-            """
-        ),
-        {"picked": quantity_available, "allocated": task.quantity_to_pick, "iid": task.item_id, "bid": task.bin_id},
-    )
-
-    # 4. Update sales_order_lines.quantity_picked (wave or standard)
-    breakdown = db.execute(
-        text("SELECT id, so_id, so_line_id, quantity FROM wave_pick_breakdown WHERE pick_task_id = :tid ORDER BY so_id"),
-        {"tid": pick_task_id},
-    ).fetchall()
-
-    if breakdown:
-        # Wave pick - distribute available quantity FIFO by SO ID
-        remaining_to_give = quantity_available
-        for bd in breakdown:
-            give = min(remaining_to_give, bd.quantity)
-            short_qty = bd.quantity - give
-            db.execute(
-                text(
-                    "UPDATE wave_pick_breakdown SET quantity_picked = :picked, short_quantity = :short WHERE id = :bid"
-                ),
-                {"picked": give, "short": short_qty, "bid": bd.id},
-            )
-            if give > 0:
-                db.execute(
-                    text(
-                        "UPDATE sales_order_lines SET quantity_picked = quantity_picked + :qty WHERE so_line_id = :sol_id"
-                    ),
-                    {"qty": give, "sol_id": bd.so_line_id},
-                )
-            remaining_to_give -= give
-    else:
-        # Standard pick - single SO line
-        db.execute(
-            text(
-                "UPDATE sales_order_lines SET quantity_picked = quantity_picked + :qty WHERE so_line_id = :sol_id"
-            ),
-            {"qty": quantity_available, "sol_id": task.so_line_id},
-        )
-
-    # 5. Audit log
-    item = db.execute(
-        text("SELECT sku FROM items WHERE item_id = :iid"),
-        {"iid": task.item_id},
-    ).fetchone()
-
-    batch = db.execute(
-        text("SELECT warehouse_id FROM pick_batches WHERE batch_id = :bid"),
-        {"bid": task.batch_id},
-    ).fetchone()
-
     write_audit_log(
         db,
         action_type=ACTION_PICK,
@@ -979,45 +908,50 @@ def short_pick(db, pick_task_id, quantity_available, username):
         details={
             "pick_task_id": pick_task_id,
             "item_id": task.item_id,
-            "sku": item.sku,
+            "sku": task.sku,
             "quantity_to_pick": task.quantity_to_pick,
             "quantity_picked": quantity_available,
             "shortage": shortage,
+            "held_for_count": shortage,
             "bin_id": task.bin_id,
             "batch_id": task.batch_id,
             "type": "SHORT_PICK",
         },
     )
 
+    result = _pick_response(db, task, quantity_available, TASK_SHORT)
     db.commit()
-
-    bin_row = db.execute(
-        text("SELECT bin_code FROM bins WHERE bin_id = :bid"),
-        {"bid": task.bin_id},
-    ).fetchone()
-
-    return {
-        "task": {
-            "pick_task_id": pick_task_id,
-            "status": TASK_SHORT,
-            "sku": item.sku,
-            "quantity_to_pick": task.quantity_to_pick,
-            "quantity_picked": quantity_available,
-            "shortage": shortage,
-            "bin_code": bin_row.bin_code,
-        },
-    }
+    return result
 
 
 def complete_batch(db, batch_id, username):
     # 1. Load batch
     batch = db.execute(
-        text("SELECT batch_id, batch_number, status, warehouse_id FROM pick_batches WHERE batch_id = :bid"),
+        text("SELECT batch_id, batch_number, status, warehouse_id FROM pick_batches WHERE batch_id = :bid FOR UPDATE"),
         {"bid": batch_id},
     ).fetchone()
 
     if not batch:
         raise ValueError("Batch not found")
+
+    if batch.status not in (BATCH_OPEN, BATCH_IN_PROGRESS):
+        raise ValueError(f"Cannot complete a {batch.status} batch")
+
+    so_rows = db.execute(
+        text(
+            """
+            SELECT pbo.so_id, so.so_number, so.external_id, so.warehouse_id, so.status
+            FROM pick_batch_orders pbo
+            JOIN sales_orders so ON so.so_id = pbo.so_id
+            WHERE pbo.batch_id = :bid
+            ORDER BY so.so_id FOR UPDATE OF so
+            """
+        ),
+        {"bid": batch_id},
+    ).fetchall()
+
+    if any(so.status != SO_OPEN or so.warehouse_id != batch.warehouse_id for so in so_rows):
+        raise ValueError("Batch contains an order no longer open in this warehouse")
 
     # Check all tasks are in terminal state
     pending_count = db.execute(
@@ -1037,12 +971,8 @@ def complete_batch(db, batch_id, username):
     # never moves off 0. Without this guard, those lines silently advance
     # through PICKED -> PACKED -> SHIPPED.
     #
-    # A line is considered legitimately closed when EITHER
-    #   - quantity_picked >= quantity_ordered (fully picked), OR
-    #   - an explicit operator-confirmed shortfall marker exists:
-    #       * pick_tasks.status = SHORT on a task for this so_line_id, OR
-    #       * wave_pick_breakdown.short_quantity > 0 for this so_line_id
-    #         (wave picks distribute one pick_task across many SO lines).
+    # A short only covers the actual missing quantity on this line in this
+    # batch. Never use a prior batch or the entire pooled shortage as proof.
     silently_short = db.execute(
         text(
             """
@@ -1053,15 +983,14 @@ def complete_batch(db, batch_id, username):
               JOIN items i ON i.item_id = sol.item_id
              WHERE pbo.batch_id = :bid
                AND sol.quantity_picked < sol.quantity_ordered
-               AND NOT EXISTS (
-                   SELECT 1 FROM pick_tasks pt
-                    WHERE pt.so_line_id = sol.so_line_id
-                      AND pt.status = :short
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM wave_pick_breakdown wb
-                    WHERE wb.so_line_id = sol.so_line_id
-                      AND wb.short_quantity > 0
+               AND sol.quantity_ordered - sol.quantity_picked > (
+                   SELECT COALESCE(SUM(CASE WHEN wb.id IS NOT NULL THEN wb.short_quantity
+                        ELSE pt.quantity_to_pick - pt.quantity_picked END), 0)
+                     FROM pick_tasks pt
+                     LEFT JOIN wave_pick_breakdown wb ON wb.pick_task_id = pt.pick_task_id
+                    WHERE pt.batch_id = :bid AND pt.status = :short
+                      AND (CASE WHEN wb.id IS NULL THEN pt.so_line_id ELSE wb.so_line_id END)
+                          = sol.so_line_id
                )
              ORDER BY sol.so_id, sol.so_line_id
             """
@@ -1080,6 +1009,17 @@ def complete_batch(db, batch_id, username):
             + "; ".join(offenders) + more
         )
 
+    # A completed short belongs to the physical count, not the order.
+    # Retain only picked units on the line so a later retry needs fresh stock.
+    db.execute(text("""
+        UPDATE sales_order_lines l SET quantity_allocated = l.quantity_picked
+         WHERE l.so_line_id IN (
+            SELECT COALESCE(w.so_line_id, t.so_line_id)
+              FROM pick_tasks t LEFT JOIN wave_pick_breakdown w USING (pick_task_id)
+             WHERE t.batch_id = :bid AND t.status = :short
+         ) AND l.quantity_allocated > l.quantity_picked
+    """), {"bid": batch_id, "short": TASK_SHORT})
+
     # 2. Update batch
     db.execute(
         text(
@@ -1087,24 +1027,6 @@ def complete_batch(db, batch_id, username):
         ),
         {"bid": batch_id, "batch_status": BATCH_COMPLETED},
     )
-
-    # 3. Flip each SO to PICKED.
-    # v1.5.0 #119: FOR UPDATE OF so locks each sales_orders row for the
-    # rest of this transaction so two concurrent complete_batch calls
-    # that share an SO serialise on the SO aggregate. The lock scope
-    # is sales_orders only; pick_batch_orders rows are not locked.
-    so_rows = db.execute(
-        text(
-            """
-            SELECT pbo.so_id, so.so_number, so.external_id, so.warehouse_id
-            FROM pick_batch_orders pbo
-            JOIN sales_orders so ON so.so_id = pbo.so_id
-            WHERE pbo.batch_id = :bid
-            FOR UPDATE OF so
-            """
-        ),
-        {"bid": batch_id},
-    ).fetchall()
 
     # v1.5.0 #116: one pick.confirmed emit per SO that flips to PICKED.
     # All events share g.source_txn_id (the same request), but each has
@@ -1476,7 +1398,7 @@ def wave_create(db, so_ids, warehouse_id, username, exclude_so_ids=None):
         for row in db.execute(
             text(
                 "SELECT so_id, so_number, status, warehouse_id "
-                "FROM sales_orders WHERE so_id = ANY(:so_ids)"
+                "FROM sales_orders WHERE so_id = ANY(:so_ids) ORDER BY so_id FOR UPDATE"
             ),
             {"so_ids": so_ids},
         ).fetchall()
@@ -1786,48 +1708,15 @@ def _get_contributing_orders(db, pick_task_id):
 
 
 def full_revert_batch(db, batch_id, username):
-    """Cancel a batch and unwind every effect so the SOs in it are
-    indistinguishable from "never started picking."
+    """Release active sales picks once. The operator physically returns picked units.
 
-    Operator semantic (hotfix/picking-revert-allocation): cancel = wipe
-    all progress, no Resume affordance. Whatever was picked goes back
-    on the shelf (operator is responsible for physically returning),
-    whatever was reserved is freed, the line counters reset, and the
-    batch is marked CANCELLED.
-
-    Per-task effects, branched on terminal pick_task.status:
-      PENDING -> the task never fired. Decrement
-        inventory.quantity_allocated by quantity_to_pick (release the
-        bin reservation booked at create_pick_batch), decrement
-        sales_order_lines.quantity_allocated by the same amount, flip
-        the task to SKIPPED.
-      PICKED -> units physically left the bin. add_inventory restores
-        them to the source bin, decrement
-        sales_order_lines.quantity_picked by quantity_picked AND
-        quantity_allocated by quantity_to_pick, flip the task to
-        RELEASED (matches the revert flow's terminal state).
-        inventory.quantity_allocated was already cleared at
-        confirm_pick time, so no inventory.allocated change here.
-      SHORT -> the operator picked quantity_picked and shorted the
-        rest. add_inventory restores those quantity_picked units to
-        the bin if > 0, decrement sol.quantity_picked /
-        quantity_allocated. inventory.quantity_allocated was already
-        cleared at short_pick. Task flips to SKIPPED (the original
-        SHORT signal is preserved in audit; for cancel we want the
-        line back to clean).
-      SKIPPED / RELEASED -> already terminal, no-op (idempotent
-        re-entry).
-
-    Writes one SO_PICK_RELEASED audit row per task whose
-    quantity_picked > 0 (the physical inventory event), plus one
-    SO_ALLOCATION_RELEASED row per task whose allocation was undone
-    (the line-state event). TO-batch lanes are out of scope: this
-    helper only revert SO picks; TO unwind goes through the existing
-    transfer_order_service helpers."""
+    Reverse each pooled line separately and restore the bin once per task.
+    A discrepancy survives cancellation until an actual count resolves it.
+    """
     batch = db.execute(
         text(
             "SELECT batch_id, status, warehouse_id "
-            "  FROM pick_batches WHERE batch_id = :bid"
+            "  FROM pick_batches WHERE batch_id = :bid FOR UPDATE"
         ),
         {"bid": batch_id},
     ).fetchone()
@@ -1839,13 +1728,14 @@ def full_revert_batch(db, batch_id, username):
         # callers distinguish "noop" from "did work."
         return {"batch_id": batch_id, "released_tasks": 0, "noop": True}
 
+    _lock_pick_orders(db, batch_id)
     tasks = db.execute(
         text(
             "SELECT pick_task_id, so_id, so_line_id, item_id, bin_id, "
             "       quantity_to_pick, quantity_picked, status "
             "  FROM pick_tasks "
             " WHERE batch_id = :bid "
-            " FOR UPDATE"
+            " ORDER BY pick_task_id FOR UPDATE"
         ),
         {"bid": batch_id},
     ).fetchall()
@@ -1858,85 +1748,47 @@ def full_revert_batch(db, batch_id, username):
         # zero rows.
         if t.so_id is None:
             continue
-        qty_to_pick = int(t.quantity_to_pick or 0)
-        qty_picked = int(t.quantity_picked or 0)
-
-        if t.status == TASK_PENDING:
-            # Reservation only -- nothing physically moved.
-            if qty_to_pick > 0:
-                db.execute(
-                    text(
-                        "UPDATE inventory "
-                        "   SET quantity_allocated = GREATEST(0, quantity_allocated - :qty), "
-                        "       updated_at = NOW() "
-                        " WHERE item_id = :iid AND bin_id = :bid"
-                    ),
-                    {"qty": qty_to_pick, "iid": t.item_id, "bid": t.bin_id},
-                )
-            new_status = TASK_SKIPPED
-        elif t.status in (TASK_PICKED, TASK_SHORT):
-            # Physically moved qty_picked units; restore them.
-            if qty_picked > 0:
-                add_inventory(
-                    db,
-                    item_id=t.item_id,
-                    bin_id=t.bin_id,
-                    warehouse_id=batch.warehouse_id,
-                    quantity=qty_picked,
-                    lot_number=None,
-                )
-                write_audit_log(
-                    db,
-                    action_type=ACTION_SO_PICK_RELEASED,
-                    entity_type="SO",
-                    entity_id=t.so_id,
-                    user_id=username,
-                    warehouse_id=batch.warehouse_id,
-                    details={
-                        "pick_task_id": t.pick_task_id,
-                        "so_line_id": t.so_line_id,
-                        "item_id": t.item_id,
-                        "bin_id": t.bin_id,
-                        "quantity": qty_picked,
-                        "reason": "batch_cancel",
-                    },
-                )
-            new_status = TASK_RELEASED if t.status == TASK_PICKED else TASK_SKIPPED
-        else:
-            # SKIPPED / RELEASED already terminal; allocation either
-            # never booked or already undone via revert flow.
+        if t.status not in (TASK_PENDING, TASK_PICKED, TASK_SHORT):
             continue
+        shares = _sales_shares(db, t, batch)
+        if shares and sum(part.quantity_picked for part in shares) != t.quantity_picked:
+            raise ValueError("Cannot return inconsistent pooled picks")
+        if t.status == TASK_PENDING:
+            consume_reservation(db, t, batch.warehouse_id, 0, cancel=True)
+        elif t.quantity_picked:
+            stock = lock_pick_stock(db, t.item_id, t.bin_id, batch.warehouse_id)
+            db.execute(text("""
+                UPDATE inventory SET quantity_on_hand = quantity_on_hand + :qty, updated_at = NOW()
+                WHERE inventory_id = :id
+            """), {"id": stock.inventory_id, "qty": t.quantity_picked})
 
-        # Whether the task was PENDING, PICKED, or SHORT, the create
-        # step booked qty_to_pick onto sol.quantity_allocated and the
-        # picked step may have bumped sol.quantity_picked. Undo both
-        # so the line returns to the pre-batch numbers.
-        if t.so_line_id is not None and (qty_to_pick > 0 or qty_picked > 0):
-            db.execute(
-                text(
-                    "UPDATE sales_order_lines "
-                    "   SET quantity_picked = GREATEST(0, quantity_picked - :picked_qty), "
-                    "       quantity_allocated = GREATEST(0, quantity_allocated - :alloc_qty) "
-                    " WHERE so_line_id = :sol_id"
-                ),
-                {"picked_qty": qty_picked, "alloc_qty": qty_to_pick,
-                 "sol_id": t.so_line_id},
-            )
-            if qty_to_pick > 0:
+        for part in shares or [t]:
+            allocated = part.quantity if shares else t.quantity_to_pick
+            changed = db.execute(text("""
+                UPDATE sales_order_lines SET quantity_picked = quantity_picked - :picked,
+                    quantity_allocated = quantity_allocated - :allocated
+                WHERE so_line_id = :line AND quantity_picked >= :picked
+                  AND quantity_allocated >= :allocated
+            """), {"picked": part.quantity_picked, "allocated": allocated, "line": part.so_line_id})
+            if changed.rowcount != 1:
+                raise ValueError("Cannot return a pick whose line has already changed")
+            details = {"pick_task_id": t.pick_task_id, "so_line_id": part.so_line_id,
+                       "item_id": t.item_id, "bin_id": t.bin_id, "reason": "batch_cancel"}
+            if part.quantity_picked:
                 write_audit_log(
-                    db,
-                    action_type=ACTION_SO_ALLOCATION_RELEASED,
-                    entity_type="SO",
-                    entity_id=t.so_id,
-                    user_id=username,
-                    warehouse_id=batch.warehouse_id,
-                    details={
-                        "pick_task_id": t.pick_task_id,
-                        "so_line_id": t.so_line_id,
-                        "released_quantity": qty_to_pick,
-                        "reason": "batch_cancel",
-                    },
+                    db, action_type=ACTION_SO_PICK_RELEASED, entity_type="SO",
+                    entity_id=part.so_id, user_id=username, warehouse_id=batch.warehouse_id,
+                    details={**details, "quantity": part.quantity_picked},
                 )
+            write_audit_log(
+                db, action_type=ACTION_SO_ALLOCATION_RELEASED, entity_type="SO",
+                entity_id=part.so_id, user_id=username, warehouse_id=batch.warehouse_id,
+                details={**details, "released_quantity": allocated},
+            )
+        if shares:
+            db.execute(text("UPDATE wave_pick_breakdown SET quantity_picked = 0 "
+                            "WHERE pick_task_id = :tid"), {"tid": t.pick_task_id})
+        new_status = TASK_RELEASED if t.status == TASK_PICKED else TASK_SKIPPED
 
         db.execute(
             text(

@@ -38,6 +38,8 @@ from typing import Any, Dict, Optional
 from flask import g, has_request_context
 from sqlalchemy import text
 
+from services import reopen
+
 from constants import (
     ACTION_CANCEL,
     ACTION_PICK,
@@ -56,6 +58,7 @@ from constants import (
     RMA_STATUS_PARTIALLY_RECEIVED,
     RMA_STATUS_RECEIVED,
     SO_CANCELLED,
+    SO_REFUNDED,
     SO_OPEN,
     SO_PACKED,
     SO_PICKED,
@@ -67,12 +70,17 @@ from constants import (
 from services.audit_service import write_audit_log
 from services.events_service import emit_event, get_user_external_id
 from services.inventory_service import add_inventory
+from services.pick_stock import in_active_pick_batch, lock_pick_stock
 
 
 # Allowed source values for the audit_log.details.source field. Both
 # admin and inbound flows must pass one of these so an audit reader can
 # distinguish operator-initiated cancels from ERP-initiated cancels.
 ALLOWED_SOURCES = ("admin", "inbound")
+
+
+class CancelForbidden(Exception):
+    """Cancellation would cross a warehouse boundary or use an invalid bin."""
 
 
 class CancelNotAllowed(Exception):
@@ -419,21 +427,17 @@ def receive_rma(
 
 
 def _get_default_receiving_bin(db) -> int:
-    """Read the default_receiving_bin app_setting. Raises RuntimeError
-    if the setting is missing; the seed always provisions it. A
-    misconfigured deployment surfaces as a 500 by design rather than
-    silently dropping inventory restoration."""
-    row = db.execute(
-        text(
-            "SELECT value FROM app_settings WHERE key = 'default_receiving_bin'"
-        )
-    ).fetchone()
-    if not row or not row.value:
-        raise RuntimeError(
-            "default_receiving_bin app_setting is missing; cannot unwind "
-            "PICKED/PACKED cancellation"
-        )
-    return int(row.value)
+    """Resolve the configured bin without accepting malformed settings."""
+    value = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'default_receiving_bin'")
+    ).scalar()
+    try:
+        bin_id = int(value)
+    except (ValueError, TypeError):
+        raise CancelForbidden("Invalid receiving bin") from None
+    if not 0 < bin_id <= 2**31 - 1:
+        raise CancelForbidden("Invalid receiving bin")
+    return bin_id
 
 
 class ReturnVoidNotAllowed(Exception):
@@ -561,6 +565,7 @@ def cancel_sales_order(
     so_id: int,
     source: str,
     username: str,
+    warehouse_ids: Optional[list[int]] = None,
 ) -> Dict[str, Any]:
     """Cancel a sales order. Idempotent on already-cancelled.
 
@@ -573,12 +578,8 @@ def cancel_sales_order(
       pick_batch_orders; otherwise status flip only. PICKING was
       retired in mig 060, so allocation state replaces it as the
       "is this inside a batch?" signal.
-    - PICKED / PACKED: increment inventory.quantity_on_hand at the
-      default receiving bin by each line's quantity_picked, reset
-      sales_order_lines.quantity_picked / quantity_packed = 0 and
-      status = 'PENDING'. Pre-existing PICKED pick_tasks rows stay in
-      place as the audit trail of what happened. Operators move items
-      physically; the inventory record reflects the ERP-mandated state.
+    - PICKED / PACKED: hold picked units outside inventory until a
+      physical return is confirmed. Preserve pick tasks for audit.
     - SHIPPED: raises CancelNotAllowed; caller returns 4xx. The dockd
       void-ship route is the path for SHIPPED reversal.
 
@@ -586,6 +587,7 @@ def cancel_sales_order(
         so_id: sales_orders.so_id.
         source: "admin" or "inbound" (lands in audit_log.details.source).
         username: actor for audit_log.user_id.
+        warehouse_ids: allowed sites, or None for unrestricted callers.
 
     Returns dict with pre_status, so_number, audit_log_id (None on the
     idempotent already-cancelled path), and deferred_notifications: a
@@ -617,6 +619,10 @@ def cancel_sales_order(
         raise CancelNotAllowed(
             "sales order not found", current_status="UNKNOWN"
         )
+    if warehouse_ids is not None and so.warehouse_id not in warehouse_ids:
+        raise CancelForbidden("Order outside warehouse scope")
+    if so.status == SO_REFUNDED:
+        raise CancelNotAllowed("Order is already refunded", current_status=so.status)
     if so.status == SO_SHIPPED:
         raise CancelNotAllowed(
             "cannot cancel a SHIPPED order; void the ship via "
@@ -632,17 +638,58 @@ def cancel_sales_order(
             "deferred_notifications": [],
         }
 
+    # Lock and authorize the whole cascade before any stock, reason,
+    # audit or outbox changes. No restricted child may be silently skipped.
+    children = []
+    if so.order_type != ORDER_TYPE_BACKORDER:
+        children = db.execute(
+            text(
+                "SELECT so_id, warehouse_id FROM sales_orders "
+                " WHERE parent_so_id = :sid "
+                "   AND order_type = :backorder "
+                "   AND status NOT IN (:cancelled, :shipped, :refunded) ORDER BY so_id FOR UPDATE"
+            ),
+            {
+                "sid": so_id,
+                "backorder": ORDER_TYPE_BACKORDER,
+                "cancelled": SO_CANCELLED,
+                "refunded": SO_REFUNDED,
+                "shipped": SO_SHIPPED,
+            },
+        ).fetchall()
+        if warehouse_ids is not None and any(
+            child.warehouse_id not in warehouse_ids for child in children
+        ):
+            raise CancelForbidden("Backorder outside warehouse scope")
+
     pre_status = so.status
     warehouse_id = so.warehouse_id
+
+    # An active wave belongs to the batch. Neither the representative
+    # order nor a sibling can independently settle a pooled task.
+    if db.execute(text("""
+        SELECT 1 FROM pick_batches b JOIN pick_tasks t USING (batch_id)
+         WHERE b.status IN ('OPEN', 'IN_PROGRESS')
+           AND (t.so_id = :sid OR EXISTS (
+               SELECT 1 FROM wave_pick_breakdown w
+                WHERE w.pick_task_id = t.pick_task_id AND w.so_id = :sid))
+           AND (EXISTS (SELECT 1 FROM wave_pick_breakdown w WHERE w.pick_task_id = t.pick_task_id)
+                OR (:open AND t.status IN ('PICKED', 'SHORT')))
+         LIMIT 1
+    """), {"sid": so_id, "open": so.status == SO_OPEN}).scalar():
+        raise CancelNotAllowed("Release the active pick batch before cancelling this order",
+                               current_status=so.status)
 
     if pre_status == SO_OPEN:
         # OPEN with no allocation: _unwind_allocated's SELECT returns
         # nothing and the DELETEs are no-ops. OPEN inside an active
         # batch (pre-mig 060 this would have been PICKING): release
         # allocation, drop pending tasks and pick_batch_orders.
-        _unwind_allocated(db, so_id)
+        _unwind_allocated(db, so_id, warehouse_id)
+        # Admin picks can leave an OPEN order partly picked.
+        _hold_cancelled_picks(db, so_id)
     elif pre_status in (SO_PICKED, SO_PACKED):
-        _unwind_picked_or_packed(db, so_id, warehouse_id)
+        _hold_cancelled_picks(db, so_id)
     # WAITING_STOCK (mig 067) is BO-only and inventory-free; no
     # per-status unwind beyond the status flip below.
 
@@ -664,6 +711,7 @@ def cancel_sales_order(
             "so_number": so.so_number,
             "pre_status": pre_status,
             "source": source,
+            "physical_review": True,
         },
     )
 
@@ -720,43 +768,22 @@ def cancel_sales_order(
             ("backorder.cancelled", cancelled_payload, warehouse_id)
         )
 
-    # Parent-cancel cascade. Walk any non-terminal child
-    # backorder, stamp 'parent_cancelled' as its reason, and
-    # recursively cancel. The recursive call re-enters this function
-    # on the child's so_id (a different row, so FOR UPDATE does not
-    # deadlock); the child path's own emit handles backorder.cancelled.
-    # cancel_sales_order is idempotent on already-CANCELLED so a child
-    # that is already CANCELLED is a no-op.
-    if so.order_type != ORDER_TYPE_BACKORDER:
-        children = db.execute(
+    for child in children:
+        db.execute(
             text(
-                "SELECT so_id FROM sales_orders "
-                " WHERE parent_so_id = :sid "
-                "   AND order_type = :backorder "
-                "   AND status NOT IN (:cancelled, :shipped)"
+                "UPDATE sales_orders "
+                "   SET cancellation_reason = :reason "
+                " WHERE so_id = :cid"
             ),
-            {
-                "sid": so_id,
-                "backorder": ORDER_TYPE_BACKORDER,
-                "cancelled": SO_CANCELLED,
-                "shipped": SO_SHIPPED,
-            },
-        ).fetchall()
-        for child in children:
-            db.execute(
-                text(
-                    "UPDATE sales_orders "
-                    "   SET cancellation_reason = :reason "
-                    " WHERE so_id = :cid"
-                ),
-                {"reason": CANCEL_REASON_PARENT_CANCELLED, "cid": child.so_id},
-            )
-            child_result = cancel_sales_order(
-                db, so_id=child.so_id, source=source, username=username,
-            )
-            deferred_notifications.extend(
-                child_result.get("deferred_notifications", [])
-            )
+            {"reason": CANCEL_REASON_PARENT_CANCELLED, "cid": child.so_id},
+        )
+        child_result = cancel_sales_order(
+            db, so_id=child.so_id, source=source, username=username,
+            warehouse_ids=warehouse_ids,
+        )
+        deferred_notifications.extend(
+            child_result.get("deferred_notifications", [])
+        )
 
     return {
         "pre_status": pre_status,
@@ -766,7 +793,7 @@ def cancel_sales_order(
     }
 
 
-def _unwind_allocated(db, so_id: int) -> None:
+def _unwind_allocated(db, so_id: int, warehouse_id: int) -> None:
     """Pre-pick state unwind: release inventory.quantity_allocated for
     each line's pending pick_tasks, zero out
     sales_order_lines.quantity_allocated, then delete pending
@@ -775,7 +802,7 @@ def _unwind_allocated(db, so_id: int) -> None:
     no-ops."""
     lines = db.execute(
         text(
-            "SELECT so_line_id, item_id, quantity_allocated "
+            "SELECT so_line_id, item_id, quantity_allocated, quantity_picked "
             "  FROM sales_order_lines "
             " WHERE so_id = :sid AND quantity_allocated > 0"
         ),
@@ -783,6 +810,7 @@ def _unwind_allocated(db, so_id: int) -> None:
     ).fetchall()
 
     for line in lines:
+        owned = reopen.release_line(db, line.so_line_id)
         tasks = db.execute(
             text(
                 "SELECT bin_id, quantity_to_pick FROM pick_tasks "
@@ -790,18 +818,25 @@ def _unwind_allocated(db, so_id: int) -> None:
             ),
             {"sol_id": line.so_line_id, "task_status": TASK_PENDING},
         ).fetchall()
+        # A partial admin pick already left the shelf. Only the balance
+        # needs an inventory claim. Custody is handled by _hold_cancelled_picks.
+        outstanding = line.quantity_allocated - line.quantity_picked
+        if owned + sum(t.quantity_to_pick for t in tasks) != outstanding:
+            raise CancelNotAllowed(
+                "Reconcile the order's untracked reservation before cancelling",
+                current_status=SO_OPEN,
+            )
         for task in tasks:
+            try:
+                stock = lock_pick_stock(db, line.item_id, task.bin_id, warehouse_id)
+            except ValueError as exc:
+                raise CancelNotAllowed(str(exc), current_status=SO_OPEN) from exc
+            if stock.quantity_allocated - stock.quantity_count_hold - stock.quantity_reopened < task.quantity_to_pick:
+                raise CancelNotAllowed("Pick reservation is no longer available", current_status=SO_OPEN)
             db.execute(
-                text(
-                    "UPDATE inventory "
-                    "   SET quantity_allocated = quantity_allocated - :qty "
-                    " WHERE item_id = :iid AND bin_id = :bid"
-                ),
-                {
-                    "qty": task.quantity_to_pick,
-                    "iid": line.item_id,
-                    "bid": task.bin_id,
-                },
+                text("UPDATE inventory SET quantity_allocated = quantity_allocated - :qty "
+                     "WHERE inventory_id = :id"),
+                {"qty": task.quantity_to_pick, "id": stock.inventory_id},
             )
         db.execute(
             text(
@@ -812,7 +847,7 @@ def _unwind_allocated(db, so_id: int) -> None:
         )
 
     db.execute(
-        text("DELETE FROM pick_tasks WHERE so_id = :sid"),
+        text("DELETE FROM pick_tasks WHERE so_id = :sid AND status = 'PENDING'"),
         {"sid": so_id},
     )
     db.execute(
@@ -821,58 +856,89 @@ def _unwind_allocated(db, so_id: int) -> None:
     )
 
 
-def _unwind_picked_or_packed(db, so_id: int, warehouse_id: int) -> None:
-    """Post-pick state unwind. Items have already left their source
-    bins (decremented at pick-confirm time). Restore them to the
-    default receiving bin so an operator can physically move them back
-    or redirect the inventory however the ERP-mandated cancel
-    workflow requires.
+def _hold_cancelled_picks(db, so_id):
+    db.execute(text("""
+        UPDATE sales_order_lines
+           SET quantity_unconfirmed = quantity_picked, quantity_picked = 0,
+               quantity_packed = 0, quantity_allocated = 0, status = 'PENDING'
+         WHERE so_id = :sid AND quantity_picked > 0
+    """), {"sid": so_id})
+    db.execute(text("DELETE FROM pick_batch_orders WHERE so_id = :sid"), {"sid": so_id})
 
-    PICKED pick_tasks rows stay in place: they are the audit trail of
-    what physically happened. Only the SO-line state resets so a future
-    re-pick attempt (rare; cancellation is terminal in v1.9) would
-    re-allocate cleanly. pick_batch_orders is dropped so the SO does
-    not show in batch listings.
-    """
-    receiving_bin_id = _get_default_receiving_bin(db)
 
-    lines = db.execute(
-        text(
-            "SELECT so_line_id, item_id, quantity_picked "
-            "  FROM sales_order_lines "
-            " WHERE so_id = :sid AND quantity_picked > 0"
-        ),
-        {"sid": so_id},
-    ).fetchall()
+def confirm_cancelled_picks(db, *, so_id, username, warehouse_ids, lines):
+    """Apply cumulative verified totals. A retry cannot credit a unit twice."""
+    order = db.execute(text("""
+        SELECT warehouse_id, status FROM sales_orders WHERE so_id = :sid FOR UPDATE
+    """), {"sid": so_id}).fetchone()
+    if not order or (warehouse_ids is not None and order.warehouse_id not in warehouse_ids):
+        raise CancelForbidden("Order outside warehouse scope")
+    if order.status not in (SO_CANCELLED, SO_REFUNDED):
+        raise CancelNotAllowed("Order is not cancelled", order.status)
 
-    for line in lines:
-        # add_inventory handles both new-row and existing-row cases via
-        # the V-030 advisory-lock + SELECT-then-INSERT-or-UPDATE pattern.
-        # lot_number stays NULL; per-lot tracking is not part of the
-        # cancel-restore semantic.
-        add_inventory(
-            db,
-            item_id=line.item_id,
-            bin_id=receiving_bin_id,
-            warehouse_id=warehouse_id,
-            quantity=line.quantity_picked,
-            lot_number=None,
-        )
-        db.execute(
-            text(
-                "UPDATE sales_order_lines "
-                "   SET quantity_picked = 0, "
-                "       quantity_packed = 0, "
-                "       status          = 'PENDING' "
-                " WHERE so_line_id = :sol_id"
-            ),
-            {"sol_id": line.so_line_id},
-        )
+    answers = {}
+    if not isinstance(lines, list) or not lines:
+        raise CancelNotAllowed("Enter a total for every picked line", order.status)
+    for entry in lines:
+        if not isinstance(entry, dict):
+            raise CancelNotAllowed("Invalid return line", order.status)
+        lid, qty = entry.get("so_line_id"), entry.get("quantity_in_hand")
+        if type(lid) is not int or lid in answers or type(qty) is not int or qty < 0:
+            raise CancelNotAllowed("Invalid or duplicate return line", order.status)
+        answers[lid] = qty
 
-    db.execute(
-        text("DELETE FROM pick_batch_orders WHERE so_id = :sid"),
-        {"sid": so_id},
-    )
+    rows = db.execute(text("""
+        SELECT l.so_line_id, l.item_id, l.quantity_unconfirmed,
+               l.quantity_cancel_returned, i.is_lot_tracked
+          FROM sales_order_lines l JOIN items i USING (item_id)
+         WHERE l.so_id = :sid AND (l.quantity_unconfirmed > 0 OR l.quantity_cancel_returned IS NOT NULL)
+         ORDER BY l.item_id, l.so_line_id FOR UPDATE OF l
+    """), {"sid": so_id}).fetchall()
+    if answers.keys() != {row.so_line_id for row in rows}:
+        raise CancelNotAllowed("Return lines changed. Refresh the order.", order.status)
+
+    changes = []
+    bin_id = None
+    remaining = 0
+    for row in rows:
+        total = answers[row.so_line_id]
+        delta = total - (row.quantity_cancel_returned or 0)
+        if delta < 0 or delta > row.quantity_unconfirmed:
+            raise CancelNotAllowed("Return total outside the held quantity", order.status)
+        remaining += row.quantity_unconfirmed - delta
+        if total == row.quantity_cancel_returned:
+            continue
+        if delta:
+            wh = order.warehouse_id
+            if bin_id is None:
+                bin_id = _get_default_receiving_bin(db)
+                if not db.execute(text("""
+                    SELECT 1 FROM bins WHERE bin_id=:bid AND warehouse_id=:wh AND is_active FOR SHARE
+                """), {"bid": bin_id, "wh": wh}).scalar():
+                    raise CancelForbidden("Invalid receiving bin")
+            key = {"iid": row.item_id, "bid": bin_id}
+            db.execute(text("SELECT pg_advisory_xact_lock(:iid, :bid)"), key)
+            balances = db.execute(text("""
+                SELECT warehouse_id, lot_number FROM inventory
+                 WHERE item_id=:iid AND bin_id=:bid FOR UPDATE
+            """), key).fetchall()
+            if row.is_lot_tracked or len(balances) > 1 or any(
+                r.warehouse_id != wh or r.lot_number is not None for r in balances
+            ):
+                raise CancelNotAllowed("Resolve ambiguous receiving stock first", order.status)
+            add_inventory(db, item_id=row.item_id, bin_id=bin_id, warehouse_id=wh, quantity=delta)
+
+        db.execute(text("""
+            UPDATE sales_order_lines SET quantity_unconfirmed = quantity_unconfirmed - :delta,
+                   quantity_cancel_returned = :total WHERE so_line_id = :lid
+        """), {"delta": delta, "total": total, "lid": row.so_line_id})
+        changes.append({"so_line_id": row.so_line_id, "returned": delta, "total": total,
+                        "unconfirmed": row.quantity_unconfirmed - delta})
+    if changes:
+        write_audit_log(db, action_type="CONFIRM_CANCEL_PICKS", entity_type="SO",
+                        entity_id=so_id, user_id=username, warehouse_id=order.warehouse_id,
+                        details={"lines": changes, "receiving_bin_id": bin_id})
+    return {"returned": sum(c["returned"] for c in changes), "unconfirmed": remaining}
 
 
 # so-refinement: forward-flow ordering used by the revert-status path.
@@ -999,16 +1065,30 @@ def revert_sales_order_status(
     released_details = []
 
     if pick_ids:
-        tasks = db.execute(
-            text(
-                "SELECT pick_task_id, so_line_id, item_id, bin_id, "
-                "       quantity_to_pick, quantity_picked, status "
-                "  FROM pick_tasks "
-                " WHERE pick_task_id = ANY(:ids) AND so_id = :sid "
-                " FOR UPDATE"
-            ),
-            {"ids": pick_ids, "sid": so_id},
-        ).fetchall()
+        # The first order named on a pooled task does not own its siblings'
+        # units. Lock the task before reading outstanding per-line shares.
+        db.execute(text("""
+            SELECT t.pick_task_id FROM pick_tasks t
+             WHERE t.pick_task_id = ANY(:ids) AND (t.so_id = :sid OR EXISTS (
+                SELECT 1 FROM wave_pick_breakdown w WHERE w.pick_task_id = t.pick_task_id
+                AND w.so_id = :sid))
+             ORDER BY t.pick_task_id FOR UPDATE
+        """), {"ids": pick_ids, "sid": so_id})
+        tasks = db.execute(text("""
+            SELECT t.pick_task_id, t.item_id, t.bin_id, t.status, w.id AS share_id,
+                   COALESCE(w.so_line_id, t.so_line_id) AS so_line_id,
+                   COALESCE(w.quantity, t.quantity_to_pick) AS quantity_to_pick,
+                   COALESCE(w.quantity_picked, t.quantity_picked) AS quantity_picked,
+                   b.status AS batch_status
+              FROM pick_tasks t JOIN pick_batches b USING (batch_id)
+              LEFT JOIN wave_pick_breakdown w ON w.pick_task_id = t.pick_task_id
+             WHERE t.pick_task_id = ANY(:ids) AND b.warehouse_id = :wh
+               AND ((w.id IS NULL AND t.so_id = :sid)
+                    OR (w.so_id = :sid AND w.so_line_id IS NOT NULL AND w.quantity_picked > 0))
+             ORDER BY t.pick_task_id, w.id
+        """), {"ids": pick_ids, "sid": so_id, "wh": so.warehouse_id}).fetchall()
+        if any(t.share_id is not None and t.batch_status != "COMPLETED" for t in tasks):
+            raise RevertNotAllowed("Release the active wave as a batch", kind="pick_task_wrong_state")
         found_ids = {t.pick_task_id for t in tasks}
         missing = [pid for pid in pick_ids if pid not in found_ids]
         if missing:
@@ -1053,13 +1133,14 @@ def revert_sales_order_status(
                 ),
                 {"picked_qty": qty_picked, "alloc_qty": qty_allocated, "sol_id": t.so_line_id},
             )
-            db.execute(
-                text(
-                    "UPDATE pick_tasks SET status = :released "
-                    " WHERE pick_task_id = :ptid"
-                ),
-                {"released": TASK_RELEASED, "ptid": t.pick_task_id},
-            )
+            if t.share_id is not None:
+                db.execute(text("UPDATE wave_pick_breakdown SET quantity_picked = 0 WHERE id = :id"),
+                           {"id": t.share_id})
+            db.execute(text("""
+                UPDATE pick_tasks SET status = :released WHERE pick_task_id = :ptid
+                  AND NOT EXISTS (SELECT 1 FROM wave_pick_breakdown
+                                  WHERE pick_task_id = :ptid AND quantity_picked > 0)
+            """), {"released": TASK_RELEASED, "ptid": t.pick_task_id})
             # Audit row only when units actually moved. A qty_picked=0
             # release still flips the task to RELEASED and undoes the
             # allocation, but there is no physical inventory event to
@@ -1285,6 +1366,10 @@ def record_admin_pick(db, *, so_id: int, picks, username: str) -> dict:
             current_status=so.status,
         )
 
+    if in_active_pick_batch(db, so_id):
+        raise AdminPickError("Release the active pick batch first", kind="not_eligible")
+    if reopen.has_reservations(db, so_id):
+        raise AdminPickError("Use the pick queue for orders with standing reservations", kind="not_eligible")
     pick_entries = list(picks)
     if not pick_entries:
         raise AdminPickError("no picks supplied", kind="empty")
@@ -1388,19 +1473,24 @@ def record_admin_pick(db, *, so_id: int, picks, username: str) -> dict:
         # matches zero rows and RETURNING is empty. Treat that as
         # insufficient_available and raise -- the caller's transaction
         # rolls back any prior writes (batch row, prior picks).
+        try:
+            stock = lock_pick_stock(db, line.item_id, pick["bin_id"], so.warehouse_id)
+        except ValueError as exc:
+            raise AdminPickError(str(exc), kind="insufficient_available",
+                                 so_line_id=pick["so_line_id"], bin_id=pick["bin_id"],
+                                 requested=pick["quantity"]) from exc
         updated = db.execute(
             text(
                 "UPDATE inventory "
                 "   SET quantity_on_hand = quantity_on_hand - :qty, "
                 "       updated_at = NOW() "
-                " WHERE item_id = :iid AND bin_id = :bid "
+                " WHERE inventory_id = :id "
                 "   AND quantity_on_hand - quantity_allocated >= :qty "
                 "RETURNING inventory_id"
             ),
             {
                 "qty": pick["quantity"],
-                "iid": line.item_id,
-                "bid": pick["bin_id"],
+                "id": stock.inventory_id,
             },
         ).fetchone()
         if updated is None:

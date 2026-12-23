@@ -46,7 +46,7 @@ UPDATE wms_tokens
 
 The `array_append` is idempotent under the `NOT 'ship.voided' = ANY(...)` guard so a re-run is safe. The audit_log hash chain extends automatically; the V-208 / V-221 chain trigger on `wms_tokens` updates picks up the row mutation.
 
-After the UPDATE, prod's per-worker token cache picks up the change either at the next 60s TTL refresh OR via the cross-worker invalidation publish that the admin endpoint emits on update. SQL-only updates do NOT publish on the channel (the publish lives in the admin route handler), so wait one TTL window or restart the API workers if you want the change immediate.
+Updated workers read the grant at authentication time after the UPDATE commits. Older workers can keep a cached grant for 60 seconds. Check the deployed version on each worker before verifying the scope change.
 
 ## Verification on the wire
 

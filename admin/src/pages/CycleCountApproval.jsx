@@ -6,6 +6,7 @@ export default function CycleCountApproval() {
   const [adjustments, setAdjustments] = useState([]);
   const [decisions, setDecisions] = useState({});
   const [message, setMessage] = useState('');
+  const [warning, setWarning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [sortBy, setSortBy] = useState('count'); // 'count' | 'bin'
 
@@ -37,10 +38,17 @@ export default function CycleCountApproval() {
     }));
     const res = await api.post('/admin/adjustments/review', { decisions: payload });
     if (res?.ok) {
-      setMessage(`Bin decisions submitted successfully`);
-      loadPending();
+      const { approved, rejected, held_for_recount: held = [] } = await res.json();
+      setWarning(held.length > 0);
+      const details = held.map(({ adjustment_id, reason }) => {
+        const item = groupItems.find((a) => a.adjustment_id === adjustment_id);
+        return `${item?.sku || adjustment_id} (${item?.bin_code || countId}): ${reason}`;
+      });
+      setMessage([`${approved} approved, ${rejected} rejected, ${held.length} held for recount.`, ...details].join(' '));
+      await loadPending();
     } else {
       const data = await res?.json();
+      setWarning(true);
       setMessage(data?.error || 'Failed to submit decisions');
     }
     setSubmitting(false);
@@ -86,7 +94,7 @@ export default function CycleCountApproval() {
       <PageHeader title="Count Approvals" />
 
       {message && (
-        <div style={{ marginBottom: 12, fontSize: 13, color: 'var(--success)' }}>{message}</div>
+        <div role={warning ? 'alert' : 'status'} style={{ marginBottom: 12, fontSize: 13, color: warning ? 'var(--warning)' : 'var(--success)' }}>{message}</div>
       )}
 
       {adjustments.length === 0 ? (

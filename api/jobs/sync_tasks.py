@@ -73,7 +73,7 @@ def _run_sync(self, connector_name: str, warehouse_id: int, sync_type: str, meth
                     sync_type, connector_name, warehouse_id, result.records_synced,
                 )
         else:
-            error_msg = "; ".join(result.errors) if result.errors else "sync returned success=False"
+            error_msg = scrub_secrets("; ".join(result.errors)) if result.errors else "sync returned success=False"
             applied = set_error_standalone(connector_name, warehouse_id, sync_type, error_msg, run_id)
             if applied:
                 logger.warning(
@@ -95,7 +95,8 @@ def _run_sync(self, connector_name: str, warehouse_id: int, sync_type: str, meth
         safe_error = scrub_secrets(exc)
         set_error_standalone(connector_name, warehouse_id, sync_type, safe_error, run_id)
         logger.error("%s failed: connector=%s error=%s", sync_type, connector_name, safe_error)
-        raise self.retry(exc=exc)
+    # Celery can persist the retry reason. Pass only sanitized text outside the exception handler.
+    raise self.retry(exc=RuntimeError(safe_error))
 
 
 @celery_app.task(bind=True, max_retries=3, default_retry_delay=30)
@@ -137,6 +138,7 @@ def fulfillment_health_check(self, connector_name: str, warehouse_id: int):
         connector = connector_cls(config=config)
 
         result = connector.test_connection()
+        message = scrub_secrets(result.message)
         if result.connected:
             applied = set_success_standalone(connector_name, warehouse_id, "fulfillment", run_id)
             if applied:
@@ -151,19 +153,20 @@ def fulfillment_health_check(self, connector_name: str, warehouse_id: int):
                     connector_name, warehouse_id,
                 )
         else:
-            set_error_standalone(connector_name, warehouse_id, "fulfillment", result.message, run_id)
+            set_error_standalone(connector_name, warehouse_id, "fulfillment", message, run_id)
             logger.warning(
                 "fulfillment health check failed: connector=%s message=%s",
-                connector_name, result.message,
+                connector_name, message,
             )
 
-        return {"success": result.connected, "message": result.message}
+        return {"success": result.connected, "message": message}
 
     except Exception as exc:
         safe_error = scrub_secrets(exc)
         set_error_standalone(connector_name, warehouse_id, "fulfillment", safe_error, run_id)
         logger.error("fulfillment health check failed: connector=%s error=%s", connector_name, safe_error)
-        raise self.retry(exc=exc)
+    # Celery can persist the retry reason. Pass only sanitized text outside the exception handler.
+    raise self.retry(exc=RuntimeError(safe_error))
 
 
 @celery_app.task(bind=True, max_retries=3, default_retry_delay=30)
@@ -186,31 +189,39 @@ def push_fulfillment(self, connector_name: str, warehouse_id: int, order_id: str
 
         result = connector.push_fulfillment(order_id=order_id, tracking=tracking, carrier=carrier)
 
+        # Both the worker log and the result backend can persist this value.
+        # A redacted URL is not a usable external reference. Preserve success
+        # without returning a partial ID that could be used for reconciliation.
+        external_id = result.external_id
+        if external_id and scrub_secrets(external_id) != external_id:
+            external_id = None
+
         if result.success:
             applied = set_success_standalone(connector_name, warehouse_id, "fulfillment", run_id)
             if applied:
                 logger.info(
                     "push_fulfillment complete: connector=%s order=%s external_id=%s",
-                    connector_name, order_id, result.external_id,
+                    connector_name, order_id, external_id,
                 )
             else:
                 logger.warning(
                     "push_fulfillment succeeded but state was taken over; skipping write: "
                     "connector=%s order=%s external_id=%s",
-                    connector_name, order_id, result.external_id,
+                    connector_name, order_id, external_id,
                 )
         else:
-            error_msg = result.error or "push returned success=False"
+            error_msg = scrub_secrets(result.error) or "push returned success=False"
             set_error_standalone(connector_name, warehouse_id, "fulfillment", error_msg, run_id)
             logger.warning(
                 "push_fulfillment returned error: connector=%s order=%s error=%s",
                 connector_name, order_id, error_msg,
             )
 
-        return {"success": result.success, "external_id": result.external_id}
+        return {"success": result.success, "external_id": external_id}
 
     except Exception as exc:
         safe_error = scrub_secrets(exc)
         set_error_standalone(connector_name, warehouse_id, "fulfillment", safe_error, run_id)
         logger.error("push_fulfillment failed: connector=%s order=%s error=%s", connector_name, order_id, safe_error)
-        raise self.retry(exc=exc)
+    # Celery can persist the retry reason. Pass only sanitized text outside the exception handler.
+    raise self.retry(exc=RuntimeError(safe_error))

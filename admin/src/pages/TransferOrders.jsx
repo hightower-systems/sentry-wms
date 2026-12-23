@@ -1,3 +1,4 @@
+import { csvRow } from '../utils/csv.js';
 import { useState, useEffect, useMemo } from 'react';
 import { api } from '../api.js';
 import DataTable from '../components/DataTable.jsx';
@@ -57,7 +58,7 @@ function downloadShortageCsv(shortages) {
   const headers = ['sku', 'requested_qty', 'available_qty', 'committed_qty', 'shortfall'];
   const lines = [headers.join(',')];
   for (const s of shortages) {
-    lines.push(headers.map((h) => String(s[h] ?? '')).join(','));
+    lines.push(csvRow(headers.map((h) => s[h])));
   }
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);

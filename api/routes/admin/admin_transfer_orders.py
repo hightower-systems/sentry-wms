@@ -32,6 +32,7 @@ from constants import (
     ACTION_TO_REJECTED,
     ACTION_TO_SUBMITTED,
 )
+from services.pick_stock import pending_sales_claims
 from middleware.auth_middleware import require_admin_or_page_permission, require_auth
 from middleware.db import with_db
 from routes.admin import admin_bp
@@ -290,22 +291,23 @@ def _release_inventory_allocation(
     inv_rows = db.execute(
         text(
             """
-            SELECT inv.inventory_id, inv.quantity_allocated
+            SELECT inv.inventory_id, inv.bin_id, inv.quantity_allocated - inv.quantity_count_hold - inv.quantity_reopened AS releasable
               FROM inventory inv
              WHERE inv.item_id = :iid AND inv.warehouse_id = :wid
-               AND inv.quantity_allocated > 0
+               AND inv.quantity_allocated > inv.quantity_count_hold + inv.quantity_reopened
              ORDER BY inv.inventory_id ASC
              FOR UPDATE OF inv
             """
         ),
         {"iid": item_id, "wid": warehouse_id},
     ).fetchall()
+    pending = pending_sales_claims(db, item_id, warehouse_id)
     remaining = delta
     for ir in inv_rows:
         if remaining <= 0:
             break
-        give = min(remaining, ir.quantity_allocated)
-        if give == 0:
+        give = min(remaining, ir.releasable - pending.get(ir.bin_id, 0))
+        if give <= 0:
             continue
         db.execute(
             text(
@@ -1043,23 +1045,24 @@ def _decrement_source_inventory(
     inv_rows = db.execute(
         text(
             """
-            SELECT inv.inventory_id, inv.quantity_on_hand,
-                   inv.quantity_allocated
+            SELECT inv.inventory_id, inv.bin_id, inv.quantity_on_hand,
+                   inv.quantity_allocated - inv.quantity_count_hold - inv.quantity_reopened AS releasable
               FROM inventory inv
              WHERE inv.item_id = :iid AND inv.warehouse_id = :wid
-               AND inv.quantity_allocated > 0
+               AND inv.quantity_allocated > inv.quantity_count_hold + inv.quantity_reopened
              ORDER BY inv.inventory_id ASC
              FOR UPDATE OF inv
             """
         ),
         {"iid": item_id, "wid": warehouse_id},
     ).fetchall()
+    pending = pending_sales_claims(db, item_id, warehouse_id)
     remaining = qty
     for ir in inv_rows:
         if remaining <= 0:
             break
-        give = min(remaining, ir.quantity_allocated, ir.quantity_on_hand)
-        if give == 0:
+        give = min(remaining, ir.releasable - pending.get(ir.bin_id, 0), ir.quantity_on_hand)
+        if give <= 0:
             continue
         db.execute(
             text(
