@@ -9,11 +9,13 @@ cover:
   composed paths.
 - The release-only mode (new_status == current_status): picks
   release, status stays put, no SO_STATUS_REVERTED audit row, no
-  unship / unpack side effects even when current is SHIPPED / PACKED.
+  unpack side effect even when current is PACKED. A SHIPPED order
+  refuses to release picks at all.
 - The picked_qty_remaining guard: target below PICKED with any
   unreleased pick rejects loudly with kind='picked_qty_remaining'.
 - All RevertNotAllowed kinds: not_backward, invalid_status,
-  not_found, cancelled, pick_task_missing, pick_task_wrong_state.
+  not_found, cancelled, order_shipped, pick_task_missing,
+  pick_task_wrong_state.
 - Audit shape per effect (one SO_STATUS_REVERTED per request when
   status flips, one SO_PICK_RELEASED per released task, single
   SO_UNPACKED / SO_UNSHIPPED rows when those effects fire).
@@ -196,6 +198,46 @@ def _audit_rows(db, so_id, action_type=None):
         ),
         {"sid": so_id},
     ).fetchall()
+
+
+def _assert_shipped_release_refused(db, *, new_status):
+    from services.sales_order_service import (
+        RevertNotAllowed, revert_sales_order_status,
+    )
+    _ensure_user("op")
+    item_id = _insert_item()
+    _set_inv(item_id, bin_id=3, qty_on_hand=8)
+    so_id = _insert_so(
+        status="SHIPPED",
+        tracking_number="1Z999AA10123456784",
+        carrier="UPS",
+    )
+    sol_id = _insert_so_line(so_id, item_id, qty_ordered=2, qty_picked=2,
+                              qty_packed=2, status="SHIPPED")
+    pt_id = _insert_pick_task(so_id, sol_id, item_id, bin_id=3,
+                               qty_to_pick=2, status="PICKED")
+
+    with pytest.raises(RevertNotAllowed) as exc:
+        revert_sales_order_status(
+            db, so_id=so_id, new_status=new_status,
+            release_pick_task_ids=[pt_id], username="op",
+        )
+
+    assert exc.value.kind == "order_shipped"
+    row = db.execute(
+        sa_text(
+            "SELECT so.status, so.tracking_number, so.carrier, "
+            "       sol.quantity_picked, sol.quantity_packed, pt.status AS task "
+            "  FROM sales_orders so "
+            "  JOIN sales_order_lines sol ON sol.so_id = so.so_id "
+            "  JOIN pick_tasks pt ON pt.so_line_id = sol.so_line_id "
+            " WHERE so.so_id = :s"
+        ),
+        {"s": so_id},
+    ).fetchone()
+    assert tuple(row) == ("SHIPPED", "1Z999AA10123456784", "UPS", 2, 2, "PICKED")
+    assert _get_inv_on_hand(item_id, bin_id=3) == 8
+    assert _audit_rows(db, so_id) == []
 
 
 # ----------------------------------------------------------------------
@@ -413,48 +455,10 @@ class TestUnship:
         assert result["unshipped"] is True
         assert result["unpacked"] is False
 
-    def test_shipped_to_open_full_unwind(self, _db_transaction):
-        """SHIPPED -> OPEN clears shipment fields + unpacks + releases
-        every pick. All three effects compose."""
-        from services.sales_order_service import revert_sales_order_status
-        db = _db_transaction
-        _ensure_user("op")
-        item_id = _insert_item()
-        _set_inv(item_id, bin_id=3, qty_on_hand=8)
-        so_id = _insert_so(
-            status="SHIPPED",
-            tracking_number="1Z999AA10123456784",
-            carrier="UPS",
-        )
-        sol_id = _insert_so_line(so_id, item_id, qty_ordered=2,
-                                  qty_picked=2, qty_packed=2,
-                                  status="SHIPPED")
-        pt_id = _insert_pick_task(so_id, sol_id, item_id, bin_id=3,
-                                   qty_to_pick=2, status="PICKED")
-
-        result = revert_sales_order_status(
-            db, so_id=so_id, new_status="OPEN",
-            release_pick_task_ids=[pt_id], username="op",
-        )
-
-        hdr = db.execute(
-            sa_text("SELECT status, tracking_number FROM sales_orders "
-                    "WHERE so_id = :s"),
-            {"s": so_id},
-        ).fetchone()
-        assert hdr.status == "OPEN"
-        assert hdr.tracking_number is None
-        row = db.execute(
-            sa_text("SELECT quantity_packed, quantity_picked "
-                    "FROM sales_order_lines WHERE so_line_id = :s"),
-            {"s": sol_id},
-        ).fetchone()
-        assert row.quantity_packed == 0
-        assert row.quantity_picked == 0
-        assert _get_inv_on_hand(item_id, bin_id=3) == 10
-        assert result["unshipped"] is True
-        assert result["unpacked"] is True
-        assert len(result["released_pick_tasks"]) == 1
+    def test_shipped_to_open_with_releases_is_refused(self, _db_transaction):
+        """the units left the building, so one request cannot unship
+        and put them back on the bin. Nothing changes."""
+        _assert_shipped_release_refused(_db_transaction, new_status="OPEN")
 
 
 # ----------------------------------------------------------------------
@@ -499,37 +503,10 @@ class TestReleaseOnly:
         assert result["from_status"] == "PICKED"
         assert result["to_status"] == "PICKED"
 
-    def test_release_only_on_shipped_does_not_unship(self, _db_transaction):
-        """SHIPPED -> SHIPPED in release-only must NOT clear shipment
-        fields. need_unship requires new_status != SHIPPED."""
-        from services.sales_order_service import revert_sales_order_status
-        db = _db_transaction
-        _ensure_user("op")
-        item_id = _insert_item()
-        _set_inv(item_id, bin_id=3, qty_on_hand=8)
-        so_id = _insert_so(
-            status="SHIPPED",
-            tracking_number="1Z999AA10123456784",
-            carrier="UPS",
-        )
-        sol_id = _insert_so_line(so_id, item_id, qty_ordered=2,
-                                  qty_picked=2, qty_packed=2,
-                                  status="SHIPPED")
-        pt_id = _insert_pick_task(so_id, sol_id, item_id, bin_id=3,
-                                   qty_to_pick=2, status="PICKED")
-
-        revert_sales_order_status(
-            db, so_id=so_id, new_status="SHIPPED",
-            release_pick_task_ids=[pt_id], username="op",
-        )
-
-        hdr = db.execute(
-            sa_text("SELECT tracking_number, carrier FROM sales_orders "
-                    "WHERE so_id = :s"),
-            {"s": so_id},
-        ).fetchone()
-        assert hdr.tracking_number == "1Z999AA10123456784"
-        assert hdr.carrier == "UPS"
+    def test_release_only_on_shipped_is_refused(self, _db_transaction):
+        """SHIPPED -> SHIPPED release-only would credit the bin for
+        units that shipped. Refused, shipment fields untouched."""
+        _assert_shipped_release_refused(_db_transaction, new_status="SHIPPED")
 
     def test_release_only_on_packed_does_not_unpack(self, _db_transaction):
         """PACKED -> PACKED in release-only must NOT zero quantity_packed.

@@ -901,6 +901,72 @@ class RevertNotAllowed(Exception):
         self.context = context
 
 
+def list_releasable_picks(db, so_id: int) -> list:
+    """The picks an order can release back to their bins, one row per
+    pick task, with quantity_picked / quantity_allocated scoped to THIS
+    order.
+
+    A wave pick pools one SKU's units for several orders into a single
+    pick_task. pick_tasks.so_id names only the first of them, and each
+    order's share lives in wave_pick_breakdown. So a task with breakdown
+    rows belongs to the orders those rows name, for the quantity they
+    name, and to no one else: not even pick_tasks.so_id when it has no
+    row of its own (a SKU spread over two bins leaves the first order on
+    the second task with nothing in it). A task with no breakdown rows
+    (a single-order batch, an admin pick) is the order's whole.
+
+    A wave share whose quantity_picked is 0 on a PICKED task was already
+    released from its order, so it is not offered again. A cancelled
+    order returns nothing: the cancel already booked its picked units
+    back, and a revert refuses it. Shipped units are not offered either.
+    They left the building, and a revert refuses to release them.
+    """
+    status = db.execute(
+        text("SELECT status FROM sales_orders WHERE so_id = :sid"),
+        {"sid": so_id},
+    ).scalar()
+    if status is None or status in (SO_CANCELLED, SO_SHIPPED):
+        return []
+
+    return db.execute(
+        text(
+            """
+            WITH picks AS (
+                SELECT pt.pick_task_id, pt.so_line_id,
+                       pt.quantity_picked, pt.quantity_to_pick AS quantity_allocated
+                  FROM pick_tasks pt
+                 WHERE pt.so_id = :sid AND pt.status = :picked
+                   AND NOT EXISTS (
+                       SELECT 1 FROM wave_pick_breakdown wb
+                        WHERE wb.pick_task_id = pt.pick_task_id
+                   )
+                UNION ALL
+                SELECT wb.pick_task_id, MIN(wb.so_line_id),
+                       SUM(wb.quantity_picked), SUM(wb.quantity)
+                  FROM wave_pick_breakdown wb
+                  JOIN pick_tasks pt ON pt.pick_task_id = wb.pick_task_id
+                 WHERE wb.so_id = :sid AND pt.status = :picked
+                   AND wb.so_line_id IS NOT NULL
+                   AND wb.quantity_picked > 0
+                 GROUP BY wb.pick_task_id
+            )
+            SELECT p.pick_task_id, p.so_line_id, p.quantity_picked,
+                   p.quantity_allocated, pt.item_id, pt.bin_id,
+                   pt.picked_at, pt.picked_by, pt.status,
+                   i.sku, i.item_name, b.bin_code
+              FROM picks p
+              JOIN pick_tasks pt ON pt.pick_task_id = p.pick_task_id
+              JOIN items i ON i.item_id = pt.item_id
+              JOIN bins b ON b.bin_id = pt.bin_id
+              LEFT JOIN sales_order_lines sol ON sol.so_line_id = p.so_line_id
+             WHERE COALESCE(sol.quantity_shipped, 0) = 0
+             ORDER BY p.pick_task_id
+            """
+        ),
+        {"sid": so_id, "picked": TASK_PICKED},
+    ).fetchall()
+
+
 def revert_sales_order_status(
     db,
     *,
@@ -920,17 +986,25 @@ def revert_sales_order_status(
         quantity_packed on every line. No inventory move (pack does
         not touch inventory; only labels units as packed).
       * release: each pick_task_id in release_pick_task_ids restores
-        its quantity_picked to the bin it came from, decrements the
-        line's quantity_picked by the same amount, and marks the
+        this order's picked units to the bin they came from, decrements
+        the line's quantity_picked by the same amount, and marks the
         pick_task as RELEASED so a subsequent revert prompt does not
-        re-offer it.
+        re-offer it. On a pooled wave pick only this order's share
+        (wave_pick_breakdown) goes back; the share is zeroed, and the
+        task turns RELEASED once no order on it still holds units.
 
     Guards:
       * Target must be strictly lower than current (forward only by
         the normal status flow).
       * SO must exist and not be CANCELLED.
-      * Every release_pick_task_id must belong to this SO and still
-        be in TASK_PICKED state.
+      * Every release_pick_task_id must belong to this SO (as its own
+        task, or through a wave_pick_breakdown share) and still be in
+        TASK_PICKED state with units of this order's left on it.
+      * Shipped units are never released: kind='order_shipped'
+        when the order is SHIPPED, or when a line being released still
+        carries quantity_shipped. Demoting the header alone leaves the
+        shipment on record; voiding it clears quantity_shipped, after
+        which the picks release normally.
       * If target < PICKED and any line ends with quantity_picked > 0
         after releases, raises with kind='picked_qty_remaining' so the
         operator can either release more or pick a higher target.
@@ -970,7 +1044,7 @@ def revert_sales_order_status(
         )
     if so.status == SO_CANCELLED:
         raise RevertNotAllowed(
-            "cannot revert a cancelled order; reopen via the cancel-undo workflow",
+            "cannot revert a cancelled order; reopen it with Reopen Order",
             kind="cancelled",
             current_status=so.status,
         )
@@ -998,17 +1072,53 @@ def revert_sales_order_status(
     pick_ids = list({int(x) for x in release_pick_task_ids or []})
     released_details = []
 
+    # checked under the order lock every ship and void path takes, so
+    # a release asked for before the order shipped is refused here too.
+    if pick_ids and so.status == SO_SHIPPED:
+        raise RevertNotAllowed(
+            "cannot release picks on a shipped order; void the shipment first",
+            kind="order_shipped",
+            current_status=so.status,
+        )
+
     if pick_ids:
+        # A pooled wave task names only its first order on
+        # pick_tasks.so_id; every order on it, that one included, holds
+        # its units through a wave_pick_breakdown share.
         tasks = db.execute(
             text(
-                "SELECT pick_task_id, so_line_id, item_id, bin_id, "
-                "       quantity_to_pick, quantity_picked, status "
-                "  FROM pick_tasks "
-                " WHERE pick_task_id = ANY(:ids) AND so_id = :sid "
-                " FOR UPDATE"
+                "SELECT pt.pick_task_id, pt.so_line_id, pt.item_id, pt.bin_id, "
+                "       pt.quantity_to_pick, pt.quantity_picked, pt.status "
+                "  FROM pick_tasks pt "
+                " WHERE pt.pick_task_id = ANY(:ids) "
+                "   AND (pt.so_id = :sid OR EXISTS ( "
+                "        SELECT 1 FROM wave_pick_breakdown wb "
+                "         WHERE wb.pick_task_id = pt.pick_task_id AND wb.so_id = :sid)) "
+                " ORDER BY pt.pick_task_id "
+                " FOR UPDATE OF pt"
             ),
             {"ids": pick_ids, "sid": so_id},
         ).fetchall()
+        shares_by_task = {
+            t.pick_task_id: db.execute(
+                text(
+                    "SELECT id, so_id, so_line_id, quantity, quantity_picked "
+                    "  FROM wave_pick_breakdown "
+                    " WHERE pick_task_id = :tid "
+                    " ORDER BY id "
+                    " FOR UPDATE"
+                ),
+                {"tid": t.pick_task_id},
+            ).fetchall()
+            for t in tasks
+        }
+        # A wave task whose breakdown has no row for this order is not
+        # this order's, even when pick_tasks.so_id points here.
+        tasks = [
+            t for t in tasks
+            if not shares_by_task[t.pick_task_id]
+            or any(s.so_id == so_id for s in shares_by_task[t.pick_task_id])
+        ]
         found_ids = {t.pick_task_id for t in tasks}
         missing = [pid for pid in pick_ids if pid not in found_ids]
         if missing:
@@ -1024,17 +1134,62 @@ def revert_sales_order_status(
                 kind="pick_task_wrong_state",
                 wrong_state_ids=wrong_state,
             )
+
+        # (so_line_id, picked, allocated, breakdown id) per release part.
+        # quantity_to_pick (or a share's quantity) is what create_pick_batch
+        # / wave_create bumped sol.quantity_allocated by; releasing must
+        # undo that allocation so a re-scan sees the line as still needing
+        # coverage. quantity_picked is what physically moved out of the
+        # bin and goes back via add_inventory; for a normal PICKED task
+        # the two values are equal, but the split keeps the partial-pick
+        # path (qty_picked < qty_to_pick) correct rather than
+        # under-restoring the allocation.
+        parts_by_task = {}
         for t in tasks:
-            qty_picked = int(t.quantity_picked or 0)
-            # quantity_to_pick is what create_pick_batch / wave_create
-            # bumped sol.quantity_allocated by; releasing the task must
-            # undo that allocation so a re-scan sees the line as still
-            # needing coverage. quantity_picked is what physically moved
-            # out of the bin and goes back via add_inventory; for a
-            # normal PICKED task the two values are equal, but the split
-            # keeps the partial-pick path (qty_picked < qty_to_pick)
-            # correct rather than under-restoring the allocation.
-            qty_allocated = int(t.quantity_to_pick or 0)
+            shares = shares_by_task[t.pick_task_id]
+            if shares:
+                parts_by_task[t.pick_task_id] = [
+                    (s.so_line_id, int(s.quantity_picked or 0), int(s.quantity or 0), s.id)
+                    for s in shares
+                    if s.so_id == so_id
+                    and s.so_line_id is not None
+                    and (s.quantity_picked or 0) > 0
+                ]
+            else:
+                parts_by_task[t.pick_task_id] = [(
+                    t.so_line_id,
+                    int(t.quantity_picked or 0),
+                    int(t.quantity_to_pick or 0),
+                    None,
+                )]
+        already_released = [pid for pid, parts in parts_by_task.items() if not parts]
+        if already_released:
+            raise RevertNotAllowed(
+                f"pick_task(s) already released from this SO: {already_released}",
+                kind="pick_task_wrong_state",
+                wrong_state_ids=already_released,
+            )
+        shipped_line_ids = list(db.execute(
+            text(
+                "SELECT so_line_id FROM sales_order_lines "
+                " WHERE so_line_id = ANY(:ids) AND quantity_shipped > 0 "
+                " ORDER BY so_line_id"
+            ),
+            {"ids": [sol_id for parts in parts_by_task.values()
+                     for sol_id, _, _, _ in parts if sol_id is not None]},
+        ).scalars())
+        if shipped_line_ids:
+            raise RevertNotAllowed(
+                "cannot release picks on lines already shipped; "
+                "void the shipment first",
+                kind="order_shipped",
+                current_status=so.status,
+                shipped_line_ids=shipped_line_ids,
+            )
+
+        for t in tasks:
+            parts = parts_by_task[t.pick_task_id]
+            qty_picked = sum(picked for _, picked, _, _ in parts)
             if qty_picked > 0:
                 add_inventory(
                     db,
@@ -1044,34 +1199,55 @@ def revert_sales_order_status(
                     quantity=qty_picked,
                     lot_number=None,
                 )
-            db.execute(
-                text(
-                    "UPDATE sales_order_lines "
-                    "   SET quantity_picked = GREATEST(quantity_picked - :picked_qty, 0), "
-                    "       quantity_allocated = GREATEST(quantity_allocated - :alloc_qty, 0) "
-                    " WHERE so_line_id = :sol_id"
-                ),
-                {"picked_qty": qty_picked, "alloc_qty": qty_allocated, "sol_id": t.so_line_id},
+            for sol_id, picked, allocated, share_id in parts:
+                db.execute(
+                    text(
+                        "UPDATE sales_order_lines "
+                        "   SET quantity_picked = GREATEST(quantity_picked - :picked_qty, 0), "
+                        "       quantity_allocated = GREATEST(quantity_allocated - :alloc_qty, 0) "
+                        " WHERE so_line_id = :sol_id"
+                    ),
+                    {"picked_qty": picked, "alloc_qty": allocated, "sol_id": sol_id},
+                )
+                if share_id is not None:
+                    db.execute(
+                        text(
+                            "UPDATE wave_pick_breakdown SET quantity_picked = 0 "
+                            " WHERE id = :wid"
+                        ),
+                        {"wid": share_id},
+                    )
+            # A pooled task stays PICKED while another order on it still
+            # holds units, so that order can release its own share later.
+            released_share_ids = {share_id for _, _, _, share_id in parts}
+            still_held = any(
+                (s.quantity_picked or 0) > 0 and s.id not in released_share_ids
+                for s in shares_by_task[t.pick_task_id]
             )
-            db.execute(
-                text(
-                    "UPDATE pick_tasks SET status = :released "
-                    " WHERE pick_task_id = :ptid"
-                ),
-                {"released": TASK_RELEASED, "ptid": t.pick_task_id},
-            )
+            if not still_held:
+                db.execute(
+                    text(
+                        "UPDATE pick_tasks SET status = :released "
+                        " WHERE pick_task_id = :ptid"
+                    ),
+                    {"released": TASK_RELEASED, "ptid": t.pick_task_id},
+                )
             # Audit row only when units actually moved. A qty_picked=0
             # release still flips the task to RELEASED and undoes the
             # allocation, but there is no physical inventory event to
             # narrate so SO_PICK_RELEASED is skipped.
-            if qty_picked > 0:
-                released_details.append({
-                    "pick_task_id": t.pick_task_id,
-                    "so_line_id": t.so_line_id,
-                    "item_id": t.item_id,
-                    "bin_id": t.bin_id,
-                    "quantity": qty_picked,
-                })
+            for sol_id, picked, _, share_id in parts:
+                if picked > 0:
+                    detail = {
+                        "pick_task_id": t.pick_task_id,
+                        "so_line_id": sol_id,
+                        "item_id": t.item_id,
+                        "bin_id": t.bin_id,
+                        "quantity": picked,
+                    }
+                    if share_id is not None:
+                        detail["wave_share"] = True
+                    released_details.append(detail)
 
     if target_below_picked:
         # Reject mid-flight: if releases were partial, the SO would

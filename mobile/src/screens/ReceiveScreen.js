@@ -8,6 +8,7 @@ import PagedList from '../components/PagedList';
 import useBatchedReceive from '../hooks/useBatchedReceive';
 import useScreenError from '../hooks/useScreenError';
 import { orderReceiveLines, paginate } from '../utils/receiveLines';
+import { overReceivingAllowed, overReceiveBlockedMessage } from '../utils/overReceiving';
 import { useAuth } from '../auth/AuthContext';
 import client from '../api/client';
 import ScreenHeader from '../components/ScreenHeader';
@@ -45,7 +46,8 @@ export default function ReceiveScreen({ navigation, route }) {
   const [receivingBinCode, setReceivingBinCode] = useState('');
   const [showBinPicker, setShowBinPicker] = useState(false);
   const [binPickerValue, setBinPickerValue] = useState('');
-  const [allowOverReceiving, setAllowOverReceiving] = useState(true);
+  // null until the server answers; over-receiving stays blocked meanwhile.
+  const [allowOverReceiving, setAllowOverReceiving] = useState(null);
   const [stagingBins, setStagingBins] = useState([]);
   // Track qty field focus to suppress scan input auto-refocus
   const [qtyFocused, setQtyFocused] = useState(false);
@@ -69,12 +71,12 @@ export default function ReceiveScreen({ navigation, route }) {
       if (saved === 'turbo' || saved === 'standard') setMode(saved);
     }).catch(() => {});
     // Load over-receiving setting
-    client.get('/api/admin/settings/allow_over_receiving')
-      .then((resp) => {
-        const val = resp.data?.value;
-        setAllowOverReceiving(val !== 'false' && val !== false);
-      })
-      .catch(() => {});
+    client.get('/api/receiving/over-receiving')
+      .then((resp) => setAllowOverReceiving(overReceivingAllowed(resp.data)))
+      .catch((err) => {
+        // An older server answers 404 when nothing is saved: that means off.
+        if (err.response?.status === 404) setAllowOverReceiving(false);
+      });
     // Load staging bins for the bin picker
     client.get(`/api/admin/bins?warehouse_id=${warehouseId}`)
       .then((r) => {
@@ -233,7 +235,7 @@ export default function ReceiveScreen({ navigation, route }) {
     }
     const remaining = match.quantity_ordered - match.quantity_received;
     if (remaining <= 0 && !allowOverReceiving) {
-      showError(`${match.sku} already fully received (${match.quantity_received}/${match.quantity_ordered})`);
+      showError(overReceiveBlockedMessage(match, allowOverReceiving));
       return;
     }
     if (remaining <= 0 && allowOverReceiving) {
@@ -288,8 +290,7 @@ export default function ReceiveScreen({ navigation, route }) {
 
     if (totalAfterReceive > activeItem.quantity_ordered) {
       if (!allowOverReceiving) {
-        const remaining = activeItem.quantity_ordered - activeItem.quantity_received;
-        showError(`Cannot receive more than ordered (${remaining > 0 ? remaining : 0} remaining)`);
+        showError(overReceiveBlockedMessage(activeItem, allowOverReceiving));
         return;
       }
       // Show warning but allow  -  EVERY time
@@ -371,9 +372,10 @@ export default function ReceiveScreen({ navigation, route }) {
       showError('Item not on this PO');
       return;
     }
-    const projected = match.quantity_received + getPending(match.item_id) + 1;
+    const pendingQty = getPending(match.item_id);
+    const projected = match.quantity_received + pendingQty + 1;
     if (projected > match.quantity_ordered && !allowOverReceiving) {
-      showError('Cannot receive more than ordered');
+      showError(overReceiveBlockedMessage(match, allowOverReceiving, pendingQty));
       return;
     }
     const binId = receivingBinId || match.staging_bin_id || 1;

@@ -37,7 +37,11 @@ export default function CycleCountApproval() {
     }));
     const res = await api.post('/admin/adjustments/review', { decisions: payload });
     if (res?.ok) {
-      setMessage(`Bin decisions submitted successfully`);
+      const { held_for_recount: held = [] } = await res.json();
+      setMessage(held.length ? held.map((h) => {
+        const line = groupItems.find((a) => a.adjustment_id === h.adjustment_id);
+        return (line?.sku || h.adjustment_id) + ': ' + h.reason;
+      }).join(' ') : 'Bin decisions submitted successfully');
       loadPending();
     } else {
       const data = await res?.json();
@@ -86,7 +90,7 @@ export default function CycleCountApproval() {
       <PageHeader title="Count Approvals" />
 
       {message && (
-        <div style={{ marginBottom: 12, fontSize: 13, color: 'var(--success)' }}>{message}</div>
+        <div role="status" style={{ marginBottom: 12, fontSize: 13 }}>{message}</div>
       )}
 
       {adjustments.length === 0 ? (

@@ -292,6 +292,11 @@ curl http://localhost:5000/api/receiving/po/PO-001 \
 
 ---
 
+### GET /api/receiving/over-receiving
+
+Authenticated scanners can read the effective policy without access to admin settings.
+Returns `{"value":"true"}` when over-receiving is allowed, otherwise `{"value":"false"}`.
+
 ### POST /api/receiving/receive
 
 Record receipt of items from a PO into specified bins. Validates bin belongs to PO's warehouse.
@@ -333,7 +338,7 @@ curl -X POST http://localhost:5000/api/receiving/receive \
 
 ### POST /api/receiving/cancel
 
-Reverse receipts by receipt IDs. Undoes inventory additions and updates PO line quantities. As of v1.10.3, `po_id` is required and the cancel is refused -- before any inventory, PO line, or receipt row is touched -- when any listed receipt belongs to a different PO (400 with the mismatched receipt_ids).
+Reverse receipts by receipt IDs. Takes the units back out of stock (the receiving bin first, then wherever put-away moved them), updates the PO, and emits one `receipt.cancelled` event per receipt. The request applies in full or not at all. Receipts that are already cancelled are skipped, so a retry returns `reversed: 0`.
 
 - **Auth required:** Yes
 
@@ -341,14 +346,16 @@ Reverse receipts by receipt IDs. Undoes inventory additions and updates PO line 
 
 | Field | Type | Required |
 |-------|------|----------|
-| receipt_ids | array of integers | yes |
-| po_id | integer | yes (v1.10.3+) |
+| po_id | integer | yes |
+| receipt_ids | array of integers | no (empty cancels nothing) |
 
 **Response (200):**
 
 ```json
 { "message": "Cancelled 2 receipt(s)", "reversed": 2 }
 ```
+
+**Errors:** `400` when a receipt belongs to another PO or to a customer return. `409` with `kind: "insufficient_available"` when a receipt's units are no longer free (reserved, picked or shipped).
 
 ```bash
 curl -X POST http://localhost:5000/api/receiving/cancel \
@@ -628,7 +635,7 @@ Confirm a pick task. Validates scanned barcode matches the item.
 | scanned_barcode | string | yes |
 | quantity_picked | integer | yes (> 0) |
 
-**Errors:** 400 (barcode mismatch, invalid quantity)
+**Errors:** 400 (barcode mismatch, invalid quantity, partial quantity on a wave pick), 409 `insufficient_bin_stock` (the bin holds fewer units than the pick; nothing is recorded and the task stays pending)
 
 ```bash
 curl -X POST http://localhost:5000/api/picking/confirm \
@@ -646,6 +653,8 @@ Report a short pick.
 - **Auth required:** Yes
 
 **Request body:** `pick_task_id` (integer), `quantity_available` (integer, default 0)
+
+**Errors:** 400 (invalid quantity), 409 `insufficient_bin_stock` (the bin holds fewer units than `quantity_available`; nothing is recorded and the task stays pending)
 
 ```bash
 curl -X POST http://localhost:5000/api/picking/short \
@@ -675,7 +684,9 @@ curl -X POST http://localhost:5000/api/picking/complete-batch \
 
 ### POST /api/picking/cancel-batch
 
-Cancel a batch. Releases allocated inventory and resets SO statuses to OPEN.
+Cancel a batch. Releases allocated inventory and resets eligible sales orders to OPEN.
+
+A batch with shipped picks returns HTTP 409 (`error_type: batch_has_shipped_orders`) without changing stock. This also applies when creating a batch or wave would automatically cancel a previous batch. Review the shipment before releasing the picks.
 
 - **Auth required:** Yes
 
@@ -1198,6 +1209,8 @@ Returns: `open_pos`, `pending_receipts`, `items_awaiting_putaway`, `open_sos`, `
 
 Available settings: `require_packing_before_shipping`, `count_show_expected`, `allow_over_receiving`, `default_receiving_bin`, `require_count_approval_separation`
 
+`GET /api/admin/settings/allow_over_receiving` returns the value receiving enforces, not the saved row. It answers 200 with `"false"` when nothing is saved. An older `allow_over_receipt` value counts when it is the only one saved. If both are saved and disagree, over-receiving is blocked and `conflict` is `true`; save the same value to both keys to settle it. `legacy_value` is the saved `allow_over_receipt` value, or `null`.
+
 ---
 
 ### Admin - Adjustments
@@ -1210,6 +1223,10 @@ Available settings: `require_packing_before_shipping`, `count_show_expected`, `a
 | GET | `/api/admin/adjustments/list` | Adjustment history (filter: `warehouse_id`, paginated) |
 
 Self-approval blocked when `require_count_approval_separation` is enabled.
+
+An approved deduction larger than the bin now holds is not applied: it stays PENDING and is listed in `held_for_recount` with a reason. Recount the bin, then approve or reject it.
+
+A cycle count adjustment is held the same way when the item's stock in that bin changed after the count was opened, including stock that was reserved or that left and came back. Recount the bin, reject the held adjustment, then review the new count.
 
 ---
 

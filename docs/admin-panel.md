@@ -216,7 +216,7 @@ System configuration:
 - **Fulfillment Workflow**
     - Require packing before shipping (checkbox)
     - Default receiving bin (dropdown)
-    - Allow over-receiving (checkbox)
+    - Allow over-receiving (checkbox). Controls what the server and the handheld accept. Off until someone turns it on
 - **Inventory**
     - Require separate approver for cycle count adjustments (checkbox)
 - **Mobile App**

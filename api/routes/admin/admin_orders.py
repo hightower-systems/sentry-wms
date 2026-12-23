@@ -74,6 +74,7 @@ from services.events_service import (
     resolve_source_external_id,
 )
 from services.sales_order_service import (
+    list_releasable_picks,
     AdminPickError,
     CancelNotAllowed,
     ReturnVoidNotAllowed,
@@ -1139,24 +1140,7 @@ def get_sales_order(so_id):
         {"sid": so_id},
     ).fetchall()
 
-    # so-refinement: pick_tasks still in PICKED state. The revert-status
-    # modal needs item / bin attribution to offer per-pick release; the
-    # detail GET is the natural place to return it so the modal does
-    # not need a second round-trip when the operator demotes status.
-    pick_tasks = g.db.execute(
-        text("""
-            SELECT pt.pick_task_id, pt.so_line_id, pt.item_id, pt.bin_id,
-                   pt.quantity_picked, pt.picked_at, pt.picked_by,
-                   pt.status,
-                   i.sku, i.item_name, b.bin_code
-              FROM pick_tasks pt
-              JOIN items i ON i.item_id = pt.item_id
-              JOIN bins b ON b.bin_id = pt.bin_id
-             WHERE pt.so_id = :sid AND pt.status = 'PICKED'
-             ORDER BY pt.pick_task_id
-        """),
-        {"sid": so_id},
-    ).fetchall()
+    pick_tasks = list_releasable_picks(g.db, so_id)
 
     return jsonify({
         "sales_order": {
@@ -2303,7 +2287,7 @@ def revert_sales_order_status(so_id, validated):
         )
     except RevertNotAllowed as exc:
         status_code = 404 if exc.kind == "not_found" else (
-            409 if exc.kind == "picked_qty_remaining" else 400
+            409 if exc.kind in ("picked_qty_remaining", "order_shipped") else 400
         )
         body = {"error": str(exc), "kind": exc.kind, **exc.context}
         return jsonify(body), status_code

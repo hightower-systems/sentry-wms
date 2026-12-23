@@ -30,7 +30,7 @@ from middleware.auth_middleware import (
 )
 from middleware.db import with_db
 from routes.admin import admin_bp
-from services.picking_service import full_revert_batch
+from services.picking_service import BatchHasShippedOrder, full_revert_batch
 
 
 def _iso(dt):
@@ -157,6 +157,9 @@ def delete_pick_batch(batch_id):
     counters; the batch is marked CANCELLED. Idempotent on terminal
     batches. Anything the picker physically pulled is restored in the WMS;
     the operator is responsible for the matching physical return.
+
+    Refused with 409, changing nothing, while the batch holds picked units
+    of an order that shipped: those units cannot go back to the bin.
     """
     batch = g.db.execute(
         text(
@@ -206,9 +209,21 @@ def delete_pick_batch(batch_id):
         {"bid": batch_id},
     ).fetchall()
 
-    result = full_revert_batch(
-        g.db, batch_id=batch_id, username=g.current_user["username"],
-    )
+    try:
+        result = full_revert_batch(
+            g.db, batch_id=batch_id, username=g.current_user["username"],
+        )
+    except BatchHasShippedOrder as exc:
+        g.db.rollback()
+        return jsonify({
+            "error": "batch_has_shipped_orders",
+            "detail": (
+                "This batch holds picked units of shipped orders: "
+                f"{', '.join(exc.so_numbers)}. Void those shipments before "
+                "releasing the batch."
+            ),
+            "shipped_orders": exc.so_numbers,
+        }), 409
     g.db.commit()
 
     return jsonify({
