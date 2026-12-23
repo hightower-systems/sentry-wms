@@ -44,6 +44,32 @@ _LINES_MIN = 1
 _LINES_MAX = 200
 
 
+# Batch availability. The pattern and 64-char width are the lookup-key rule
+# GET /pos/availability applies to its sku parameter (routes/pos.py), so a
+# value that endpoint would answer with 404 is omitted here, not rejected.
+_AVAILABILITY_SKU_PATTERN = r"^[A-Za-z0-9_\-#.]+$"
+_AVAILABILITY_SKU_MAX = 64
+_AVAILABILITY_BATCH_MAX = 32
+
+
+class AvailabilityBatchBody(BaseModel):
+    """POST /api/v1/pos/availability-batch body. The cap counts entries as
+    sent, before duplicates are collapsed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    skus: List[
+        Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=_AVAILABILITY_SKU_MAX,
+                pattern=_AVAILABILITY_SKU_PATTERN,
+            ),
+        ]
+    ] = Field(..., min_length=1, max_length=_AVAILABILITY_BATCH_MAX)
+
+
 class ValidateCartLine(BaseModel):
     """One line in the POS cart pre-flight check.
 

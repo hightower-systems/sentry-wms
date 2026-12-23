@@ -3,6 +3,7 @@
 Endpoints (this commit):
 
     GET /api/v1/pos/availability      -- per-warehouse, per-bin stock
+    POST /api/v1/pos/availability-batch -- total stock for up to 32 SKUs
 
 The remaining three POST routes (validate-cart, checkout, refund)
 arrive in subsequent commits and reuse this blueprint.
@@ -65,6 +66,7 @@ def _backorder_warehouse_code():
 
 from middleware.db import with_db
 from schemas.pos import (
+    AvailabilityBatchBody,
     CheckoutBody,
     ReferenceOrderBody,
     RefundBody,
@@ -302,6 +304,96 @@ def availability():
         "availability": availability_by_warehouse,
     }
     return _draft_response(body, 200)
+
+
+# ----------------------------------------------------------------------
+# POST /api/v1/pos/availability-batch
+# ----------------------------------------------------------------------
+
+
+@pos_bp.route("/availability-batch", methods=["POST"])
+@require_wms_token
+@limiter.limit("120 per minute")
+@with_db
+def availability_batch():
+    """Total available quantity for up to 32 SKUs, in one read.
+
+    Each SKU follows GET /availability: qty_available is the sum that
+    endpoint reports across the token's warehouses, and every SKU it would
+    answer with 404 (unknown, inactive, or stocked only outside the token
+    scope) is left out of items with nothing to say which case applied. A
+    visible SKU with no stock is returned with qty_available 0.
+
+    Items come back in request order; a repeated SKU is answered once, at
+    its first position. One malformed SKU rejects the whole request.
+    """
+    cap_kb = get_max_body_kb()
+    if request.content_length is not None and request.content_length > cap_kb * 1024:
+        return _err(
+            "body_too_large",
+            "request body exceeds SENTRY_POS_MAX_BODY_KB",
+            413,
+            {"max_body_kb": cap_kb},
+        )
+
+    try:
+        body = AvailabilityBatchBody.model_validate(request.get_json(silent=False))
+    except ValidationError as exc:
+        return _pydantic_invalid_body(exc)
+    except Exception:
+        return _err("invalid_body", "body is not valid JSON", 422)
+
+    skus = list(dict.fromkeys(body.skus))
+    token_warehouse_ids = list(g.current_token.get("warehouse_ids") or [])
+    if not token_warehouse_ids:
+        return _draft_response({"items": []}, 200)
+
+    # per_bin nets lots within a bin, and only bins left above zero count,
+    # so an over-allocated bin never reduces another bin's stock. The HAVING
+    # is the single endpoint's leak probe: no stock in scope but some
+    # outside it drops the row here, before it reaches the app.
+    rows = g.db.execute(
+        text(
+            """
+            WITH per_bin AS (
+                SELECT i.item_id, i.sku, i.item_name,
+                       inv.warehouse_id = ANY(:wh_ids) AS in_scope,
+                       SUM(inv.quantity_on_hand - inv.quantity_allocated) AS qty,
+                       BOOL_OR(inv.quantity_on_hand - inv.quantity_allocated > 0)
+                           AS has_stock
+                  FROM items i
+                  LEFT JOIN inventory inv ON inv.item_id = i.item_id
+                 WHERE i.sku = ANY(:skus)
+                   AND i.is_active
+                 GROUP BY i.item_id, i.sku, i.item_name,
+                          inv.warehouse_id, inv.bin_id
+            )
+            SELECT sku, item_name,
+                   COALESCE(SUM(qty) FILTER (WHERE in_scope AND qty > 0), 0) AS qty
+              FROM per_bin
+             GROUP BY item_id, sku, item_name
+            HAVING COALESCE(BOOL_OR(in_scope AND qty > 0), FALSE)
+                OR NOT COALESCE(BOOL_OR(NOT in_scope AND has_stock), FALSE)
+            """
+        ),
+        {"skus": skus, "wh_ids": token_warehouse_ids},
+    ).fetchall()
+
+    by_sku = {r.sku: r for r in rows}
+    return _draft_response(
+        {
+            "items": [
+                {
+                    "sku":           sku,
+                    "name":          by_sku[sku].item_name,
+                    "qty_available": int(by_sku[sku].qty),
+                }
+                for sku in skus
+                if sku in by_sku
+            ]
+        },
+        200,
+    )
 
 
 # ----------------------------------------------------------------------
