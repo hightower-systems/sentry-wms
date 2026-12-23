@@ -1,13 +1,14 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { useScrollToTop } from '@react-navigation/native';
-import { View, Text, TouchableOpacity, TextInput, ScrollView, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, TextInput, ScrollView, Modal, StyleSheet } from 'react-native';
 import ScanInput from '../components/ScanInput';
 import ScreenHeader from '../components/ScreenHeader';
 import ErrorPopup from '../components/ErrorPopup';
 import useScreenError from '../hooks/useScreenError';
+import useItemTransfer from '../hooks/useItemTransfer';
 import { useAuth } from '../auth/AuthContext';
 import client from '../api/client';
-import { colors, fonts, radii, screenStyles, buttonStyles, listStyles } from '../theme/styles';
+import { colors, fonts, radii, screenStyles, buttonStyles, modalStyles, listStyles } from '../theme/styles';
 
 const STEPS = ['SCAN ITEM', 'SCAN FROM BIN', 'SCAN TO BIN'];
 
@@ -15,96 +16,12 @@ export default function TransferScreen({ navigation }) {
   const { warehouseId } = useAuth();
   const scrollRef = React.useRef(null);
   useScrollToTop(scrollRef);
-  const [step, setStep] = useState(0);
-  const [item, setItem] = useState(null);
-  const [locations, setLocations] = useState([]);
-  const [fromBin, setFromBin] = useState(null);
-  const [toBin, setToBin] = useState(null);
-  const [quantity, setQuantity] = useState('1');
   const { error, scanDisabled, showError, clearError } = useScreenError();
-  const [success, setSuccess] = useState(false);
-
-  const handleScan = async (barcode) => {
-    if (step === 0) {
-      // Scan item
-      try {
-        const resp = await client.get(`/api/lookup/item/${encodeURIComponent(barcode)}`);
-        if (!resp.data?.item) {
-          showError('Item not found');
-          return;
-        }
-        setItem(resp.data.item);
-        setLocations(resp.data.locations || []);
-        setStep(1);
-      } catch {
-        showError('Item not found');
-      }
-    } else if (step === 1) {
-      // Scan from bin
-      try {
-        const resp = await client.get(`/api/lookup/bin/${encodeURIComponent(barcode)}`);
-        if (!resp.data?.bin) {
-          showError('Bin not found');
-          return;
-        }
-        const bin = resp.data.bin;
-        // Check item is in this bin
-        const inBin = locations.find(
-          (l) => l.bin_id === bin.bin_id || l.bin_code === bin.bin_code
-        );
-        if (!inBin) {
-          showError('Item not found in this bin');
-          return;
-        }
-        setFromBin({ ...bin, available: inBin.quantity_on_hand });
-        setQuantity('1');
-        setStep(2);
-      } catch {
-        showError('Bin not found');
-      }
-    } else if (step === 2) {
-      // Scan to bin
-      try {
-        const resp = await client.get(`/api/lookup/bin/${encodeURIComponent(barcode)}`);
-        if (!resp.data?.bin) {
-          showError('Bin not found');
-          return;
-        }
-        setToBin(resp.data.bin);
-        setStep(3);
-      } catch {
-        showError('Bin not found');
-      }
-    }
-  };
-
-  const handleConfirm = async () => {
-    const qty = parseInt(quantity, 10);
-    if (!qty || qty <= 0) return;
-
-    try {
-      await client.post('/api/transfers/move', {
-        item_id: item.item_id,
-        from_bin_id: fromBin.bin_id,
-        to_bin_id: toBin.bin_id,
-        quantity: qty,
-        warehouse_id: warehouseId,
-      });
-      setSuccess(true);
-    } catch (err) {
-      showError(err.response?.data?.error || 'Transfer failed');
-    }
-  };
-
-  const resetAll = () => {
-    setStep(0);
-    setItem(null);
-    setLocations([]);
-    setFromBin(null);
-    setToBin(null);
-    setQuantity('1');
-    setSuccess(false);
-  };
+  const {
+    step, item, locations, fromBin, toBin, quantity, success, preferred, prompt, submitting,
+    setQuantity, handleScan, confirmTransfer, updatePreferred, skipPreferred,
+    clearFromBin, clearToBin, reset,
+  } = useItemTransfer({ client, warehouseId, showError });
 
   return (
     <View style={screenStyles.screen}>
@@ -117,7 +34,7 @@ export default function TransferScreen({ navigation }) {
             <Text style={styles.successDetail}>
               {quantity}x {item?.sku} moved from {fromBin?.bin_code} to {toBin?.bin_code}
             </Text>
-            <TouchableOpacity style={[buttonStyles.buttonPrimary, { width: '100%' }]} onPress={resetAll}>
+            <TouchableOpacity style={[buttonStyles.buttonPrimary, { width: '100%' }]} onPress={reset}>
               <Text style={buttonStyles.buttonPrimaryText}>NEW TRANSFER</Text>
             </TouchableOpacity>
             <TouchableOpacity style={[buttonStyles.buttonSecondary, { width: '100%', marginTop: 8 }]} onPress={() => navigation.goBack()}>
@@ -154,13 +71,36 @@ export default function TransferScreen({ navigation }) {
               </View>
             )}
 
+            {item && (
+              <View style={styles.preferredCard}>
+                <Text style={listStyles.label}>PREFERRED BIN</Text>
+                {preferred.status === 'set' ? (
+                  <>
+                    <Text style={styles.preferredBinCode}>{preferred.bin.bin_code}</Text>
+                    {preferred.bin.zone_name && (
+                      <Text style={styles.preferredZone}>{preferred.bin.zone_name}</Text>
+                    )}
+                  </>
+                ) : preferred.status === 'unset' ? (
+                  <Text style={styles.preferredText}>No preferred bin set.</Text>
+                ) : preferred.status === 'unavailable' ? (
+                  <>
+                    <Text style={styles.preferredText}>Unavailable. You can still transfer.</Text>
+                    <Text style={styles.preferredSub}>{preferred.reason}</Text>
+                  </>
+                ) : (
+                  <Text style={styles.preferredText}>Loading...</Text>
+                )}
+              </View>
+            )}
+
             {fromBin && (
               <View style={styles.infoCard}>
                 <View style={styles.infoCardHeader}>
                   <Text style={listStyles.label}>FROM BIN</Text>
                   <TouchableOpacity
                     style={styles.clearBtn}
-                    onPress={() => { setFromBin(null); setToBin(null); setStep(1); }}
+                    onPress={clearFromBin}
                   >
                     <Text style={styles.clearBtnText}>X</Text>
                   </TouchableOpacity>
@@ -176,7 +116,7 @@ export default function TransferScreen({ navigation }) {
                   <Text style={listStyles.label}>TO BIN</Text>
                   <TouchableOpacity
                     style={styles.clearBtn}
-                    onPress={() => { setToBin(null); setStep(2); }}
+                    onPress={clearToBin}
                   >
                     <Text style={styles.clearBtnText}>X</Text>
                   </TouchableOpacity>
@@ -204,16 +144,62 @@ export default function TransferScreen({ navigation }) {
                     value={quantity}
                     onChangeText={setQuantity}
                     keyboardType="number-pad"
+                    editable={!submitting}
                   />
                 </View>
-                <TouchableOpacity style={buttonStyles.buttonPrimary} onPress={handleConfirm}>
-                  <Text style={buttonStyles.buttonPrimaryText}>CONFIRM TRANSFER</Text>
+                <TouchableOpacity
+                  style={[buttonStyles.buttonPrimary, submitting && buttonStyles.buttonDisabled]}
+                  onPress={confirmTransfer}
+                  disabled={submitting}
+                >
+                  <Text style={buttonStyles.buttonPrimaryText}>{submitting ? 'MOVING...' : 'CONFIRM TRANSFER'}</Text>
                 </TouchableOpacity>
               </>
             )}
           </>
         )}
       </ScrollView>
+
+      {/* Preferred bin prompt, same wording as Put-Away */}
+      <Modal visible={!!prompt} transparent animationType="fade">
+        <View style={modalStyles.overlay}>
+          <View style={modalStyles.card}>
+            <Text style={styles.modalTitle}>Set preferred bin for</Text>
+            <Text style={styles.modalItemName}>{prompt?.item.item_name}</Text>
+            <Text style={styles.modalSku}>{prompt?.item.sku}</Text>
+            <View style={modalStyles.divider} />
+            {prompt?.type === 'set_new' ? (
+              <Text style={modalStyles.body}>
+                Set {prompt.newBin.bin_code} as preferred bin?
+              </Text>
+            ) : (
+              <Text style={modalStyles.body}>
+                Change preferred bin from {prompt?.oldBin?.bin_code} to {prompt?.newBin?.bin_code}?
+              </Text>
+            )}
+            <View style={modalStyles.actions}>
+              <TouchableOpacity
+                style={[buttonStyles.buttonPrimary, { flex: 1 }, submitting && buttonStyles.buttonDisabled]}
+                onPress={updatePreferred}
+                disabled={submitting}
+              >
+                <Text style={buttonStyles.buttonPrimaryText}>
+                  {prompt?.type === 'set_new' ? 'YES' : 'UPDATE'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[buttonStyles.buttonSecondary, { flex: 1 }]}
+                onPress={skipPreferred}
+                disabled={submitting}
+              >
+                <Text style={buttonStyles.buttonSecondaryText}>
+                  {prompt?.type === 'set_new' ? 'SKIP' : 'KEEP'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       <ErrorPopup
         visible={!!error}
@@ -243,10 +229,23 @@ const styles = StyleSheet.create({
   itemName: { fontSize: 13, color: colors.textMuted, marginTop: 2 },
   locationList: { marginTop: 8 },
   locationText: { fontFamily: fonts.mono, fontSize: 12, color: colors.textMuted, marginTop: 2 },
+  preferredCard: {
+    borderWidth: 2, borderStyle: 'dashed', borderColor: colors.copper, borderRadius: 0,
+    padding: 6, marginBottom: 8, alignItems: 'center',
+  },
+  preferredBinCode: { fontFamily: fonts.mono, fontSize: 20, fontWeight: '700', color: colors.copper },
+  preferredZone: {
+    fontFamily: fonts.mono, fontSize: 10, color: colors.copper, letterSpacing: 0.3, marginTop: 1, textTransform: 'uppercase',
+  },
+  preferredText: { fontFamily: fonts.mono, fontSize: 13, fontWeight: '600', color: colors.textMuted },
+  preferredSub: { fontSize: 12, color: colors.textMuted, marginTop: 2, textAlign: 'center' },
   binValue: { fontFamily: fonts.mono, fontSize: 16, fontWeight: '700', color: colors.textPrimary },
   available: { fontFamily: fonts.mono, fontSize: 12, color: colors.textMuted, marginTop: 2 },
   qtyRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
   successSection: { alignItems: 'center', paddingVertical: 24 },
   successText: { fontFamily: fonts.mono, fontSize: 18, fontWeight: '700', color: colors.success, marginBottom: 8 },
   successDetail: { fontFamily: fonts.mono, fontSize: 13, color: colors.textMuted, marginBottom: 24, textAlign: 'center' },
+  modalTitle: { fontFamily: fonts.mono, fontSize: 12, fontWeight: '600', color: colors.textMuted, letterSpacing: 0.3 },
+  modalItemName: { fontSize: 16, fontWeight: '600', color: colors.textPrimary, marginTop: 4 },
+  modalSku: { fontFamily: fonts.mono, fontSize: 14, color: colors.textMuted, marginTop: 2 },
 });

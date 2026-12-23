@@ -19,6 +19,7 @@ from constants import (
     TASK_PENDING, TASK_PICKED, TASK_SHORT, TASK_SKIPPED, TASK_RELEASED,
     ACTION_PICK, ACTION_SO_PICK_RELEASED, ACTION_SO_ALLOCATION_RELEASED,
     BIN_PICKABLE, BIN_PICKABLE_STAGING,
+    order_type_allows_fulfillment_ops,
 )
 
 
@@ -214,6 +215,49 @@ def cancel_prior_user_batches(db, username, warehouse_id):
     return cancelled
 
 
+def _outbound_pick_refusal(so):
+    """Why this order can never be picked, or None when its type allows it.
+
+    a return SO (the <orig>-RMA) sits at OPEN while its goods are on
+    the way back, so the status check alone let one into a pick. `so` is any
+    row carrying so_number and order_type. order_type is written once, at
+    insert, so reading it without a row lock is safe."""
+    if order_type_allows_fulfillment_ops(so.order_type):
+        return None
+    return (
+        f"Sales order {so.so_number} is a return and cannot be picked. "
+        "Receive it as a return instead."
+    )
+
+
+def _refuse_ineligible_orders_in_batch(orders):
+    """Stop work on a batch that already holds an order no pick may touch.
+
+    Batch creation refuses returns, so this only fires for a batch opened
+    before that check existed. Cancelling the batch puts back whatever was
+    picked and frees the other orders to be picked again."""
+    for so in orders:
+        if _outbound_pick_refusal(so):
+            raise ValueError(
+                f"Sales order {so.so_number} is a return and cannot be picked. "
+                "Cancel this batch and start again without it."
+            )
+
+
+def _orders_on_task(db, pick_task_id):
+    """Every sales order a pick task serves: its own, plus each share of a
+    pooled wave pick. Empty for a transfer order task."""
+    return db.execute(
+        text(
+            "SELECT so_number, order_type FROM sales_orders WHERE so_id IN ("
+            "   SELECT so_id FROM pick_tasks WHERE pick_task_id = :tid"
+            "   UNION SELECT so_id FROM wave_pick_breakdown WHERE pick_task_id = :tid"
+            ") ORDER BY so_id"
+        ),
+        {"tid": pick_task_id},
+    ).fetchall()
+
+
 def _active_batch_by_so(db, so_ids):
     """Map so_id -> batch_id for every SO in `so_ids` that currently sits in an
     OPEN / IN_PROGRESS pick batch. One set-based query over the whole list."""
@@ -309,7 +353,7 @@ def create_pick_batch(db, so_identifiers, warehouse_id, username, exclude_so_ids
         so = db.execute(
             text(
                 """
-                SELECT so_id, so_number, so_barcode, status, warehouse_id
+                SELECT so_id, so_number, so_barcode, status, warehouse_id, order_type
                 FROM sales_orders
                 WHERE (so_number = :ident OR so_barcode = :ident)
                   AND warehouse_id = :wh
@@ -323,6 +367,9 @@ def create_pick_batch(db, so_identifiers, warehouse_id, username, exclude_so_ids
             raise ValueError(f"Sales order '{ident}' not found")
         if so.so_id in exclude_set:
             continue
+        refusal = _outbound_pick_refusal(so)
+        if refusal:
+            raise ValueError(refusal)
         if so.status != SO_OPEN:
             raise ValueError(f"Sales order '{ident}' status is {so.status}, must be OPEN")
 
@@ -692,6 +739,7 @@ def confirm_pick(db, pick_task_id, scanned_barcode, quantity_picked, username):
         raise ValueError("Pick task not found")
     if task.status != TASK_PENDING:
         raise ValueError(f"Pick task is already {task.status}")
+    _refuse_ineligible_orders_in_batch(_orders_on_task(db, pick_task_id))
 
     # Cap quantity to task requirement to prevent over-pick
     if quantity_picked > task.quantity_to_pick:
@@ -888,6 +936,7 @@ def short_pick(db, pick_task_id, quantity_available, username):
         raise ValueError("Pick task not found")
     if task.status != TASK_PENDING:
         raise ValueError(f"Pick task is already {task.status}")
+    _refuse_ineligible_orders_in_batch(_orders_on_task(db, pick_task_id))
 
     if quantity_available > task.quantity_to_pick:
         raise ValueError(
@@ -1018,6 +1067,20 @@ def complete_batch(db, batch_id, username):
 
     if not batch:
         raise ValueError("Batch not found")
+
+    # Completing flips every order on the batch to PICKED, which would push a
+    # return onto the outbound ladder and lose its receiving status.
+    _refuse_ineligible_orders_in_batch(
+        db.execute(
+            text(
+                "SELECT so.so_number, so.order_type "
+                "  FROM pick_batch_orders pbo "
+                "  JOIN sales_orders so ON so.so_id = pbo.so_id "
+                " WHERE pbo.batch_id = :bid ORDER BY so.so_id"
+            ),
+            {"bid": batch_id},
+        ).fetchall()
+    )
 
     # Check all tasks are in terminal state
     pending_count = db.execute(
@@ -1256,7 +1319,7 @@ def wave_validate(db, barcode, warehouse_id, username=None):
     so = db.execute(
         text(
             """
-            SELECT so_id, so_number, status, warehouse_id
+            SELECT so_id, so_number, status, warehouse_id, order_type
             FROM sales_orders
             WHERE (so_number = :barcode OR so_barcode = :barcode)
               AND warehouse_id = :wh
@@ -1283,6 +1346,10 @@ def wave_validate(db, barcode, warehouse_id, username=None):
 
 
 def _validate_so(db, so):
+    refusal = _outbound_pick_refusal(so)
+    if refusal:
+        return {"valid": False, "error": refusal, "status_code": 400}
+
     if so.status != SO_OPEN:
         active_batch = db.execute(
             text(
@@ -1475,7 +1542,7 @@ def wave_create(db, so_ids, warehouse_id, username, exclude_so_ids=None):
         row.so_id: row
         for row in db.execute(
             text(
-                "SELECT so_id, so_number, status, warehouse_id "
+                "SELECT so_id, so_number, status, warehouse_id, order_type "
                 "FROM sales_orders WHERE so_id = ANY(:so_ids)"
             ),
             {"so_ids": so_ids},
@@ -1503,6 +1570,9 @@ def wave_create(db, so_ids, warehouse_id, username, exclude_so_ids=None):
             raise ValueError(f"SO not found: {so_id}")
         if so.warehouse_id != warehouse_id:
             raise ValueError(f"SO {so.so_number} is in a different warehouse")
+        refusal = _outbound_pick_refusal(so)
+        if refusal:
+            raise ValueError(refusal)
         if so.status != SO_OPEN:
             raise ValueError(f"SO {so.so_number} status is {so.status}, must be OPEN")
         active_batch_id = active_batch_by_so.get(so_id)

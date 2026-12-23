@@ -18,10 +18,29 @@ These v1 surfaces have their own machine-readable specs and runbooks rather than
 | Productivity Dashboard (v1.8.0) | `GET /api/v1/dashboard/productivity?start=&end=&warehouse_id=`, `GET/PUT /api/v1/dashboard/preferences` | cookie + CSRF (ADMIN role on productivity; any auth on preferences with `user_id` from session only) | 60s in-process cache; 90-day max range; `audit_log` aggregation through `ix_audit_log_dashboard` |
 | Operations Dashboard (v1.23.0) | `GET /api/v1/dashboard/received?start=&end=&warehouse_id=`, `GET /api/v1/dashboard/shipping-health?start=&end=&warehouse_id=` | cookie + CSRF (logged-in admin session) | `received` aggregates `audit_log` RECEIVE rows per PO; `shipping-health` returns per-channel outbound health for the admin-defined channel set in `app_settings.dashboard_bubble_origins` (a JSON array of `{origin, label}` matched against `sales_orders.order_origin`; empty -> no channels). start/end default to today |
 | Dockd shipping (v1.9.0) | `GET /api/v1/dockd/orders/<so_number>`, `POST /api/v1/dockd/orders/<so_number>/ship`, `POST /api/v1/dockd/orders/<so_number>/void-ship` | `X-WMS-Token` with `dockd.dispatch` scope (cross-direction tokens rejected 403 `wrong_token_direction`) | [dockd OpenAPI](api/dockd-openapi.yaml), [operator runbook](runbooks/dockd-operator-provisioning.md). Sentinel-row idempotency on `(token_id, idempotency_key)` with SHA-256 body hash; concurrent ship serialized via `SELECT ... FOR UPDATE` on `sales_orders`; `ship.voided/1` emitted on outbox at void time. |
-| POS endpoint surface (v1.10.0) | `GET /api/v1/pos/availability`, `POST /api/v1/pos/validate-cart`, `POST /api/v1/pos/checkout`, `POST /api/v1/pos/refund` | `X-WMS-Token` with `pos.dispatch` scope (a fourth direction; mixed-direction tokens carrying any of `event_types` / `source_system` / `inbound_resources` rejected 403 `cross_direction_scope_violation`) | Per-route idempotency on `sales_orders.idempotency_key` (UNIQUE) with SHA-256 body hash + `cached_response_body` for exact-bytes replay; `X-Idempotent-Replay: true` on cache hits; same key + different body returns 409. Atomic checkout + refund via per-line `SELECT ... FOR UPDATE` ordered by `(item_id, bin_id)` to prevent deadlock; `SET LOCAL lock_timeout` / `statement_timeout` translates contention to 503 `lock_contention` with `Retry-After: 1`. Refund enforces a 90-day window, card-vs-cash tender lock, and once-per-original-SO guard. PCI-scope guard at the Pydantic boundary: card tenders are an explicit allowlist (`card_brand`, `card_last4`, `auth_code`, `external_ref`); any other field (PAN-shaped or otherwise) fails 422. |
+| POS endpoint surface (v1.10.0) | `GET /api/v1/pos/availability`, `POST /api/v1/pos/availability-batch` (1–32 SKUs), `POST /api/v1/pos/validate-cart`, `POST /api/v1/pos/checkout`, `POST /api/v1/pos/refund` | `X-WMS-Token` with `pos.dispatch` scope (a fourth direction; mixed-direction tokens carrying any of `event_types` / `source_system` / `inbound_resources` rejected 403 `cross_direction_scope_violation`) | Per-route idempotency on `sales_orders.idempotency_key` (UNIQUE) with SHA-256 body hash + `cached_response_body` for exact-bytes replay; `X-Idempotent-Replay: true` on cache hits; same key + different body returns 409. Atomic checkout + refund via per-line `SELECT ... FOR UPDATE` ordered by `(item_id, bin_id)` to prevent deadlock; `SET LOCAL lock_timeout` / `statement_timeout` translates contention to 503 `lock_contention` with `Retry-After: 1`. Refund enforces a 90-day window, card-vs-cash tender lock, and once-per-original-SO guard. PCI-scope guard at the Pydantic boundary: card tenders are an explicit allowlist (`card_brand`, `card_last4`, `auth_code`, `external_ref`); any other field (PAN-shaped or otherwise) fails 422. |
 | Returns / RMA (v1.24.0) | `POST /api/admin/sales-orders/<so_id>/create-rma`, `POST /api/admin/sales-orders/<so_id>/receive-return` (admin); `GET /api/v1/pos/sales-orders/<so_number>`, `POST /api/v1/pos/reference-orders` (`X-WMS-Token` `pos.dispatch`) | cookie + CSRF (sales-orders page key) on admin; token on POS | Post-fulfillment order types (`replacement` / `exchange` / `return`) link to their original via `parent_so_id` with `<orig>-RMA` / `-REPLACEMENT` / `-EXCHANGE` / `-REFUND` numbering (migration 070-073). `create-rma` mints the goods-in return SO; `receive-return` books a line into a disposition bin (idempotent on a handheld-supplied key), advances the RMA status, and emits `return.received/1`. POS checkout mints replacement/exchange children off an attached original; `reference-orders` stubs a source-system-only original so a child can link it. |
 
 Tokens are managed through the admin panel's API tokens page. Both `X-WMS-Token` issuance and the cross-direction scope rules (a token cannot reach both inbound and outbound surfaces unless explicitly opted into both) are documented in [SECURITY.md](https://github.com/hightower-systems/sentry-wms/blob/main/SECURITY.md).
+
+### POST /api/v1/pos/availability-batch
+
+Send a POS token with `pos.dispatch` in `X-WMS-Token`. The request accepts 1–32
+SKU strings, including duplicates. An invalid SKU or an out-of-range list
+rejects the request with HTTP 422.
+
+```json
+{"skus":["SKU-1","SKU-2","SKU-1"]}
+```
+
+```json
+{"items":[{"sku":"SKU-1","name":"Widget","qty_available":4}]}
+```
+
+Each visible SKU appears once in first-requested order. The total sums positive
+per-bin availability across the token's warehouses. As with the single-SKU
+lookup, a visible item can have zero stock. Unknown, inactive and out-of-scope
+items are omitted. An omitted SKU is not a confirmed zero.
 
 ---
 
@@ -532,7 +551,7 @@ Validate a single SO barcode before adding to a wave batch.
 
 **Request body:** `so_barcode` (string), `warehouse_id` (integer)
 
-**Errors:** 400 (invalid SO), 404 (not found), 409 (already in active batch)
+**Errors:** 400 (invalid SO, or a return order), 404 (not found), 409 (already in active batch)
 
 ```bash
 curl -X POST http://localhost:5000/api/picking/wave-validate \

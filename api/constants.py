@@ -76,8 +76,8 @@ ORDER_TYPE_SO_SUFFIX = {
 
 def order_type_allows_fulfillment_ops(order_type):
     """Single source of truth for whether an SO's order_type may undergo
-    an outbound fulfillment operation -- admin pick, release picked qty,
-    or partial fulfill. Every order_type is eligible EXCEPT return: a
+    an outbound fulfillment operation -- handheld batch or wave pick,
+    admin pick, release picked qty, or partial fulfill. Every order_type is eligible EXCEPT return: a
     return SO (the <orig>-RMA goods-in) is inbound and runs a separate
     status lifecycle (OPEN -> PARTIALLY_RECEIVED -> RECEIVED), so the
     outbound OPEN/PICKED/PACKED/SHIPPED ladder these ops assume does not
