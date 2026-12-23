@@ -106,6 +106,32 @@ class DatabaseTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.diff_after(sql), [])
 
+    def test_migration_082_repairs_fresh_installs(self):
+        migration = next((suc.REPO / "db" / "migrations").glob("082_*.sql"))
+        old_name = (
+            "ALTER TABLE sales_orders RENAME CONSTRAINT "
+            "sales_orders_idempotency_key_uniq TO sales_orders_idempotency_key_key;"
+        )
+        unowned = "ALTER SEQUENCE audit_log_log_id_seq OWNED BY NONE;"
+        states = {
+            "already aligned": "SELECT 1;",
+            "earlier fresh install": unowned + old_name,
+            "both constraints": unowned + old_name + "ALTER TABLE sales_orders "
+            "ADD CONSTRAINT sales_orders_idempotency_key_uniq "
+            "UNIQUE (idempotency_key);",
+        }
+        for name, sql in states.items():
+            with (
+                self.subTest(name),
+                suc.temporary_database("repair", template=self.fresh) as database,
+            ):
+                suc.psql(database, "-c", sql)
+                for _ in range(2):  # the second run must be a no-op
+                    suc.psql(database, "-f", str(migration))
+                    self.assertEqual(
+                        suc.schema_diff(suc.dump_schema(database), self.fresh_dump), []
+                    )
+
 
 class CommandTest(unittest.TestCase):
     """End to end, with the current schema standing in for the baseline."""

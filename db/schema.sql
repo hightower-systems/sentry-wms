@@ -275,7 +275,8 @@ CREATE TABLE sales_orders (
     -- db/migrations/056_sales_orders_pos_columns.sql.
     order_source            VARCHAR(20) NOT NULL DEFAULT 'web',
     external_txn_ref        VARCHAR(128),
-    idempotency_key         VARCHAR(64) UNIQUE,
+    idempotency_key         VARCHAR(64)
+                            CONSTRAINT sales_orders_idempotency_key_uniq UNIQUE,
     idempotency_body_hash   CHAR(64),
     cached_response_body    JSONB,
     order_type              VARCHAR(20) NOT NULL DEFAULT 'sale'
@@ -561,6 +562,8 @@ CREATE TABLE audit_log (
     prev_hash BYTEA,
     row_hash BYTEA
 );
+
+ALTER SEQUENCE audit_log_log_id_seq OWNED BY audit_log.log_id;
 
 CREATE INDEX ix_audit_log_action ON audit_log(action_type, created_at);
 CREATE INDEX ix_audit_log_entity ON audit_log(entity_type, entity_id);
