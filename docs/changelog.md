@@ -6,6 +6,14 @@ is a shorter, docs-site-friendly summary.
 
 ---
 
+## v1.38.0 -- Inventory safeguards, preferred bins and batch POS availability
+
+*2026-12-23.* [Full notes](https://github.com/hightower-systems/sentry-wms/releases/tag/v1.38.0).
+
+Pickers can no longer confirm more units than a bin holds. Handheld users can update the preferred bin after an item transfer, and POS clients can check up to 32 SKUs in one request. No database migration is required. Check both over-receiving settings before upgrading the API, then update admin and rebuild the handheld app (1.38.0, Android versionCode 14).
+
+---
+
 ## v1.37.0 -- Sales orders open in place, related records, table row identity
 
 *2026-08-20.* [Full notes](https://github.com/hightower-systems/sentry-wms/releases/tag/v1.37.0).

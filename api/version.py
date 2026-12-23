@@ -1,3 +1,3 @@
 """Sentry WMS version."""
 
-__version__ = "1.30.0"
+__version__ = "1.38.0"
