@@ -632,7 +632,7 @@ def deliver_one(
         )
 
     # #225: load_secret_for_signing acquires FOR SHARE on the
-    # webhook_secrets row. We must commit BEFORE the HTTP send so
+    # subscription row. We must commit BEFORE the HTTP send so
     # the rotation wait is bounded by sign duration (microseconds)
     # rather than the HTTP round-trip (up to 10s). Stamp
     # secret_generation on the delivery row from the row actually

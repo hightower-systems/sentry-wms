@@ -193,16 +193,12 @@ def load_secret_for_signing(cur, subscription_id: str) -> SecretMaterial:
     connection pooling, etc.); this function does not commit or
     rollback. Works with both default cursors and RealDictCursor.
 
-    #225: the SELECT uses ``FOR SHARE`` to lock the secret row for
-    the duration of the dispatcher's open transaction. The admin's
-    rotate_webhook_secret takes ``FOR UPDATE`` on webhook_secrets
-    rows in its own transaction; ``FOR SHARE`` here makes those
-    UPDATE/DELETE/INSERT statements wait until the dispatcher
-    commits, eliminating the window where T1 reads gen=1, T2
-    rotates, and T1 then signs with what is now stored as gen=2.
-    The dispatcher's caller must commit before the HTTP send so
-    the rotation wait is bounded by the sign duration (microseconds)
-    rather than the HTTP round-trip (up to 10s).
+    Lock the subscription shared until signing commits. Admin rotation
+    locks that same row FOR UPDATE before changing either generation.
+    Reading the secret in a second statement gets a fresh READ COMMITTED
+    snapshot after any wait. Locking webhook_secrets directly would
+    require UPDATE privileges that the dispatcher must not have.
+    The caller commits before HTTP so network latency cannot block rotation.
 
     The returned SecretMaterial's ``generation`` reflects the row
     actually read; the dispatcher stamps that value on the wire
@@ -210,9 +206,15 @@ def load_secret_for_signing(cur, subscription_id: str) -> SecretMaterial:
     generation consumer cannot get out of sync with rotation.
     """
     cur.execute(
+        "SELECT subscription_id FROM webhook_subscriptions "
+        "WHERE subscription_id = %s FOR SHARE",
+        (str(subscription_id),),
+    )
+    if cur.fetchone() is None:
+        raise RuntimeError(f"no primary (generation=1) secret found for subscription {subscription_id}")
+    cur.execute(
         "SELECT generation, secret_ciphertext FROM webhook_secrets "
-        "WHERE subscription_id = %s AND generation = 1 "
-        "FOR SHARE",
+        "WHERE subscription_id = %s AND generation = 1",
         (str(subscription_id),),
     )
     row = cur.fetchone()

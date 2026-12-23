@@ -101,6 +101,7 @@ ROLE_SCRIPTS = [
             ("webhook_deliveries", "INSERT"),
             ("webhook_deliveries", "UPDATE"),
             ("webhook_secrets", "SELECT"),
+            ("dispatcher_alert_destinations", "SELECT"),
         },
     ),
 ]
@@ -320,6 +321,42 @@ class TestRoleCreationScripts:
             f"role {role} is missing expected grants: {missing}\n"
             f"actual grants: {sorted(actual)}"
         )
+
+        if role == "sentry_dispatcher":
+            self._check_dispatcher_access(role)
+
+    def _check_dispatcher_access(self, role):
+        """Exercise the real queries under the operator-created login."""
+        from services.webhook_dispatcher import signing
+        from services.webhook_dispatcher.dispatcher_health import HealthMonitor
+
+        url = _scratch_url(self.scratch)
+        sid = str(uuid.uuid4())
+        admin = psycopg2.connect(url)
+        try:
+            with admin, admin.cursor() as cur:
+                cur.execute("INSERT INTO connectors(connector_id, display_name) VALUES ('trial','Trial')")
+                cur.execute(
+                    "INSERT INTO webhook_subscriptions(subscription_id, connector_id, display_name, delivery_url) "
+                    "VALUES (%s, 'trial', 'Trial', 'https://example.invalid')", (sid,)
+                )
+                cur.execute(
+                    "INSERT INTO webhook_secrets(subscription_id, generation, secret_ciphertext) "
+                    "VALUES (%s, 1, %s)", (sid, signing._get_fernet().encrypt(os.urandom(32)))
+                )
+        finally:
+            admin.close()
+
+        conn = psycopg2.connect(url, user=role, password="test-pw-grants")
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT has_any_column_privilege('webhook_secrets','UPDATE'), "
+                            "has_table_privilege('notification_webhooks','SELECT')")
+                assert cur.fetchone() == (False, False)
+                assert signing.load_secret_for_signing(cur, sid).generation == 1
+                assert not HealthMonitor(url)._subscribed_alert_types(cur)
+        finally:
+            conn.close()
 
     def test_missing_var_exits_nonzero(
         self, script, role, var_name, expected_grants

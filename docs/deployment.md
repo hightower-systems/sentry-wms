@@ -106,9 +106,15 @@ any other starting point. From 081, apply 082–084 in order first.
   for migration in db/migrations/085_receiving_replay.sql db/migrations/086_event_commit_order.sql; do
     "${stack[@]}" exec -T db sh -ec 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$migration"
   done
-  "${stack[@]}" up -d --wait
+  # Keep application services stopped until reconciliation below.
 )
 ```
+
+Before starting services, complete [restore and dispatcher checks](runbooks/restore-dispatcher.md).
+For a dedicated dispatcher reapply `db/role-dispatcher.sql` with the
+existing role password to install the filtered alert view. Only after
+reconciliation and confirmation that the old dispatcher cannot restart,
+run `docker compose -f docker-compose.prod.yml up -d --wait`.
 
 Initialization scripts only run on an empty volume. Verify each migration
 succeeded before resuming operations. Migration 085 requires explicit opt-in

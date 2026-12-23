@@ -1,0 +1,25 @@
+name: Upgrade and recovery
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  restore:
+    name: Verify database and dispatcher recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The drills read the two released trees by commit ID.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rehearse populated upgrades and failed migration recovery
+        run: python3 -Bu tools/restore/drill.py
+      - name: Build candidate and recover after interrupted delivery
+        run: |
+          set -euo pipefail
+          RESTORE_IMAGE=$(docker build --quiet --file api/Dockerfile .)
+          export RESTORE_IMAGE
+          python3 -Bu tools/restore/resume.py

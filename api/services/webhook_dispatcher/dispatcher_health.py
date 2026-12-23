@@ -83,6 +83,14 @@ def _default_send(url: str, card: dict) -> bool:
     return bool(outcome.delivered)
 
 
+def _destinations(cur) -> str:
+    # The operator-created role reads a filtered view installed by
+    # db/role-dispatcher.sql. Single-role deployments have no such view.
+    if cur.connection.info.user == "sentry_dispatcher":
+        return "public.dispatcher_alert_destinations"
+    return "public.notification_webhooks"
+
+
 class HealthMonitor(threading.Thread):
     """Background thread that polls dispatcher health and fans out
     Teams alerts. One per dispatcher process; mirrors the
@@ -208,9 +216,9 @@ class HealthMonitor(threading.Thread):
         Teams notification_webhook subscribes to. Empty -> the monitor
         is a no-op this cycle."""
         cur.execute(
-            """
+            f"""
             SELECT DISTINCT unnest(event_filter) AS et
-              FROM notification_webhooks
+              FROM {_destinations(cur)}
              WHERE enabled = TRUE
                AND channel_kind = 'teams'
             """
@@ -301,9 +309,9 @@ class HealthMonitor(threading.Thread):
         to ``alert_type``. Per-webhook isolation: one bad row (decrypt
         failure, send error) does not stop the rest."""
         cur.execute(
-            """
+            f"""
             SELECT webhook_id, url
-              FROM notification_webhooks
+              FROM {_destinations(cur)}
              WHERE enabled = TRUE
                AND channel_kind = 'teams'
                AND %s = ANY(event_filter)

@@ -105,3 +105,15 @@ GRANT SELECT, UPDATE               ON webhook_subscriptions TO sentry_dispatcher
 GRANT INSERT, SELECT, UPDATE       ON webhook_deliveries    TO sentry_dispatcher;
 GRANT USAGE                        ON SEQUENCE webhook_deliveries_delivery_id_seq TO sentry_dispatcher;
 GRANT SELECT                       ON webhook_secrets       TO sentry_dispatcher;
+
+-- The health monitor needs only enabled Teams destinations subscribed to
+-- dispatcher alerts. Never grant this role the whole notifications table.
+CREATE OR REPLACE VIEW public.dispatcher_alert_destinations
+WITH (security_barrier = true) AS
+SELECT webhook_id, url, event_filter, enabled, channel_kind
+FROM public.notification_webhooks
+WHERE enabled AND channel_kind = 'teams'
+  AND event_filter && ARRAY['dispatcher.delivery_stalled', 'dispatcher.dlq_growth',
+                            'dispatcher.subscription_lagging', 'dispatcher.subscription_paused']::text[];
+REVOKE ALL ON public.dispatcher_alert_destinations FROM PUBLIC;
+GRANT SELECT ON public.dispatcher_alert_destinations TO sentry_dispatcher;
