@@ -222,3 +222,24 @@ jobs:
           # mutate the env at the test level.
           SENTRY_PUBSUB_HMAC_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
         run: cd api && python -m pytest tests/ -v
+
+  connector-kit:
+    name: Offline connector contract
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test the fake store and reference adapter
+        run: |
+          python -B -m unittest discover -s tools/connector_kit
+          python -B tools/connector_kit/run.py
+      - name: Reproduce the saved failure report
+        run: |
+          result=0
+          python -B tools/connector_kit/run.py --broken trust-backup > actual.txt || result=$?
+          test "$result" -eq 1
+          diff -u tools/connector_kit/failure-report.txt actual.txt

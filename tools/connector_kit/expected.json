@@ -1,0 +1,7 @@
+[
+  {"step":"accepted","order_id":"O-1","line_id":"L-1","ordered":2,"shipped":0,"cancelled":0,"custody":10,"outstanding":2,"available":8,"listed":8},
+  {"step":"redelivered","order_id":"O-1","line_id":"L-1","ordered":2,"shipped":0,"cancelled":0,"custody":10,"outstanding":2,"available":8,"listed":8},
+  {"step":"part_shipped","order_id":"O-1","line_id":"L-1","ordered":2,"shipped":1,"cancelled":0,"custody":9,"outstanding":1,"available":8,"listed":8},
+  {"step":"remainder_cancelled","order_id":"O-1","line_id":"L-1","ordered":2,"shipped":1,"cancelled":1,"custody":9,"outstanding":0,"available":9,"listed":9},
+  {"step":"replayed","order_id":"O-1","line_id":"L-1","ordered":2,"shipped":1,"cancelled":1,"custody":9,"outstanding":0,"available":9,"listed":9}
+]

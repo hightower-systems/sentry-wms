@@ -1,0 +1,12 @@
+{
+  "mapping_version": 1,
+  "event_version": 1,
+  "connector": "fake",
+  "store": "juniper",
+  "location": "loc-1",
+  "warehouse": "JS",
+  "variant": "variant-1",
+  "sku": "JS-MUG",
+  "unit": "each",
+  "opening": 10
+}

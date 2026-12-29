@@ -1,0 +1,43 @@
+Connector conformance
+Mapping 1, events 1
+
+PASS partial-then-cancel
+PASS cancel-before-ship
+PASS cancel-after-ship
+PASS duplicated
+PASS changed-request
+PASS reordered
+PASS missing-backfilled
+PASS same-order-version
+PASS too-many
+PASS ambiguous
+PASS out-of-contract
+PASS lost-response
+PASS lost-request
+PASS no-answer
+PASS crashed
+PASS disconnected
+PASS old-quantity
+PASS echoes
+PASS listing-changed
+PASS fulfilled-by-hand
+FAIL restored
+     Restore a backup taken before the shipment, then replay the handover.
+     exception MISSING_FULFILLMENT: expected True, got False
+     reserved: expected 2, got 1
+     available: expected 8, got 9
+     channel version during review: expected 3, got 4
+     changed replay: expected conflict, got refused
+PASS restored-unnoticed
+FAIL offline-restore
+     Hold the listing after a shipment neither the backup nor the store knows.
+     exception MISSING_FULFILLMENT: expected True, got False
+     reserved: expected 2, got 0
+     available: expected 8, got 10
+     channel quantity: expected 8, got 10
+     replayed handover: expected applied, got refused
+     custody: expected 9, got 10
+     available: expected 9, got 10
+     exception CANCEL_AFTER_SHIP: expected True, got False
+
+21 passed, 2 failed
